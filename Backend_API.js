@@ -154,9 +154,33 @@ function doPost(e) {
       var action = String((body && body.action) || '').trim();
       var payload = body.payload; // Payload can be anything
 
-      if (allowedActions.hasOwnProperty(action)) {
+      const syncActions = ['flightSyncReady', 'getFlightSyncBaseline', 'applyFlightSyncOperation', 'getFlightSyncReview',
+        'getFlightLogData', 'getFlightRouteData', 'initializeWB'];
+      if (action === 'flightSyncConnectivityProbe') {
+        output = { success: true, data: _offlineSyncConnectivityProbe_(body.args) };
+      } else if (syncActions.includes(action)) {
+        const { ss, actor } = _offlineSyncContext_();
+        const args = body.args;
+        const expected = ['flightSyncReady', 'getFlightSyncReview'].includes(action) ? 0 : 1;
+        if (!Array.isArray(args) || args.length !== expected) throw new Error('Invalid synchronization argument count.');
+        let result;
+        if (action === 'flightSyncReady') {
+          _offlineSyncLedger_(ss);
+          result = { authenticated: true, protocol: 1 };
+        } else if (action === 'applyFlightSyncOperation') result = _offlineSyncApply_(ss, actor, args[0]);
+        else if (action === 'getFlightSyncBaseline') result = _offlineSyncBaseline_(ss, actor, args[0]);
+        else if (action === 'getFlightSyncReview') result = _offlineSyncReview_(ss, actor);
+        else {
+          _offlineSyncLeg_(ss, actor, args[0]);
+          const readers = { getFlightLogData: _getFlightLogDataFromSpreadsheet_,
+            getFlightRouteData: _getFlightRouteDataFromSpreadsheet_, initializeWB: _initializeWBFromSpreadsheet_ };
+          result = readers[action](ss, args[0]);
+        }
+        output = { success: true, data: result };
+      } else if (Object.prototype.hasOwnProperty.call(allowedActions, action)) {
         // Execute the mapped function, passing the payload if it exists
-        var result = allowedActions[action](payload);
+        var result = ['getPerformanceSetup', 'getPilotAirportDataChunk'].includes(action) && Array.isArray(body.args)
+          ? allowedActions[action](...body.args.slice(0, 2)) : allowedActions[action](payload);
         output = { success: true, data: result };
       } else {
         output = { success: false, error: 'Unknown or unauthorized action: ' + action };
@@ -166,8 +190,6 @@ function doPost(e) {
     output = { success: false, error: err && err.message ? err.message : String(err) };
   }
 
-  // To prevent CORS errors from an external PWA, we need to return proper headers.
-  // ContentService JSON responses handle simple CORS automatically.
   return ContentService
     .createTextOutput(JSON.stringify(output))
     .setMimeType(ContentService.MimeType.JSON);

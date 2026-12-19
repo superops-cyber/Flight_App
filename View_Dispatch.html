@@ -2591,6 +2591,7 @@ function finalizeMission() {
     : null;
 
   const mH = {
+    isNew: true, // allocated from the displayed next ID; server may reallocate on collision
     date: document.getElementById('fDate').value,
     time: document.getElementById('fTime').value || "08:00", // Default if empty
     type: document.getElementById('flightType').value,

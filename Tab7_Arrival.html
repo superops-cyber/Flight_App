@@ -681,6 +681,16 @@
   }
 
   function _arr7Nearest(rows, keyNames, target, valueNames, fallback) {
+    if (keyNames.length === 1 && keyNames[0] === 'HUMIDITY') {
+      const categories = (rows || []).filter(r => /^(LESS|MORE) THAN 80%$/i.test(String(r.HUMIDITY || '').trim()));
+      if (categories.length) {
+        const label = target < 80 ? 'LESS THAN 80%' : 'MORE THAN 80%';
+        const row = categories.find(r => String(r.HUMIDITY).trim().toUpperCase() === label);
+        const factor = row && Number(row.HUMIDITY_FACTOR);
+        if (!Number.isFinite(factor) || factor <= 0) throw new Error('Missing humidity factor: ' + label);
+        return factor;
+      }
+    }
     const points = [];
     (rows || []).forEach(function(r) {
       const k = parseFloat(_arr7Val(r, keyNames, ''));
@@ -720,7 +730,7 @@
 
   function _arr7Surface(rows, surfaceText, valueNames, fallback) {
     const key = _arr7Norm(surfaceText || '');
-    if (!key) return fallback || 1;
+    if (!key) return NaN;
     for (let i = 0; i < (rows || []).length; i++) {
       const rowSurface = _arr7Norm(_arr7Val(rows[i], ['SURFACE'], ''));
       if (!rowSurface) continue;
@@ -729,7 +739,33 @@
         if (!isNaN(v)) return v;
       }
     }
-    return fallback || 1;
+    return NaN;
+  }
+
+  function _arr7CalculationSurface_(surface, rows, translator, surfaceOptions) {
+    const options = (rows || []).map(function(row) { return String(_arr7Val(row, ['SURFACE'], '')).trim(); })
+      .filter(Boolean);
+    if (!options.length) (surfaceOptions || []).forEach(function(value) { options.push(String(value)); });
+    const translations = Object.assign({}, translator || {});
+    const paved = options.find(function(value) { return /^(ASPHALT|PAVED)$/i.test(value.trim()); });
+    if (paved) ['ASFALTO', 'ASPHALTO', 'CONCRETO', 'ASFALTO CONCRETO', 'CIMENTO'].forEach(function(key) {
+      translations[key] = paved;
+    });
+    const selectOptions = options.map(function(value) { return { value: value, textContent: value }; });
+    return _perfResolveSurfaceValue_(surface, translations, selectOptions) || surface;
+  }
+
+  function _arr7ShowSurfaceError_(message) {
+    window.arrival7.lastResult = null;
+    const banner = document.getElementById('arr7-banner');
+    if (banner) { banner.className = 'arrival7-banner nogo'; banner.textContent = message; }
+    ['arr7-roll', 'arr7-planned', 'arr7-margin'].forEach(function(id) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = '—';
+    });
+    const trace = document.getElementById('arr7-trace-panel');
+    if (trace) trace.style.display = 'none';
+    window.drawArrivalRunwayDiagram(window.arrival7.selectedRunway, null);
   }
 
   function _arr7InterpBase(baseRows, weightKg) {
@@ -843,6 +879,9 @@
       const isWet = surfaceCondition === 'WET';
       const surfaceTo = _arr7Surface(perfRows, surface, [isWet ? 'TAKEOFF_WET' : 'TAKEOFF_DRY'], 1);
       const surfaceLdg = _arr7Surface(perfRows, surface, [isWet ? 'LANDING_WET' : 'LANDING_DRY'], 1);
+      if (!isFinite(surfaceTo) || !isFinite(surfaceLdg)) {
+        return { success:false, error:'Surface multiplier unavailable. Select a supported surface and condition.' };
+      }
       const slopeProfile = _arr7NormalizeSlopeProfile(slopeProfileRaw, runwayLengthM, slopePercent);
 
       let headTailComponent = 0;
@@ -2008,9 +2047,12 @@
       window.arrival7.calcReference = calcReference || { baseRows: [], perfRows: [] };
     }
 
+    payload.surface = _arr7CalculationSurface_(payload.surface, calcReference && calcReference.perfRows,
+      window.arrival7.surfaceTranslator, window.arrival7.surfaceOptions);
     if (calcReference && Array.isArray(calcReference.baseRows) && calcReference.baseRows.length && Array.isArray(calcReference.perfRows) && calcReference.perfRows.length) {
       const result = _arr7CalcLocally(payload, calcReference);
       if (!result || !result.success) {
+        if (result && String(result.error || '').indexOf('Surface multiplier unavailable') === 0) _arr7ShowSurfaceError_(result.error);
         if (showToast && window.M) M.toast({html: (result && result.error) ? result.error : 'Arrival calc failed', classes:'red'});
         return;
       }
@@ -2054,6 +2096,7 @@
     google.script.run
       .withSuccessHandler(function(result){
         if (!result || !result.success) {
+          if (result && String(result.error || '').indexOf('Surface multiplier unavailable') === 0) _arr7ShowSurfaceError_(result.error);
           if (showToast && window.M) M.toast({html: (result && result.error) ? result.error : 'Arrival calc failed', classes:'red'});
           return;
         }

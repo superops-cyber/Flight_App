@@ -504,7 +504,7 @@ function _supervisorBuildRunwayGapForLeg_(lookup, parsedRoute, legPayload, rawRo
     length: Number(selected[cols.length] || 0) || 0,
     width: Number(selected[cols.width] || 0) || 0,
     slope: Number(verified.slopePercent || knownNorm.slopePercent || 0) || 0,
-    surface: String(selected[cols.surface] || '').trim(),
+    surface: String(selected[cols.surface] || selected[cols.officialSurface] || '').trim(),
     elevation: Number((cols.elevation >= 0 ? selected[cols.elevation] : null) || verified.elevationFt || knownNorm.elevationFt || 0) || 0,
     knownFeatures: Array.isArray(features) ? features : [],
     surveySlopeSegments: Array.isArray(slopeSegs) ? slopeSegs : [],
@@ -1124,11 +1124,11 @@ function _supervisorApplyTrainingToDispatchRaw_(rawText, training) {
   return JSON.stringify(parsed);
 }
 
-function _supervisorAircraftTypeFromRegistration_(registration) {
+function _supervisorAircraftTypeFromRegistration_(registration, spreadsheet) {
   var reg = String(registration || '').trim().toUpperCase();
   if (!reg) return '';
   try {
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet();
     var sh = ss.getSheetByName(APP_SHEETS.AIRCRAFT);
     if (!sh || sh.getLastRow() < 2) return '';
     var values = sh.getDataRange().getValues();
@@ -1507,7 +1507,10 @@ function _dutyDepartmentFromDescription_(text) {
 }
 
 function _toolsLoadStaffRows_() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  return _toolsLoadStaffRowsFromSpreadsheet_(SpreadsheetApp.getActiveSpreadsheet());
+}
+
+function _toolsLoadStaffRowsFromSpreadsheet_(ss) {
   var pilotsSheet = getRequiredSheet_(ss, APP_SHEETS.PILOTS, '_toolsLoadStaffRows_');
   var data = pilotsSheet.getDataRange().getValues();
   if (!data || data.length < 2) return [];
@@ -1672,7 +1675,7 @@ function _toolsDutyConfigDescriptions_() {
   };
 }
 
-function _passengerConsentReadConfigMap_() {
+function _passengerConsentReadConfigMap_(ss) {
   var out = {
     PASSENGER_TERMS_STATEMENT_1: '',
     PASSENGER_TERMS_STATEMENT_2: '',
@@ -1687,7 +1690,7 @@ function _passengerConsentReadConfigMap_() {
   });
 
   try {
-    var cfg = _toolsDutyReadConfigMap_();
+    var cfg = _toolsDutyReadConfigMap_(ss);
     Object.keys(out).forEach(function(key) {
       if (Object.prototype.hasOwnProperty.call(cfg, key)) {
         out[key] = String(cfg[key] == null ? '' : cfg[key]).trim() || String(defaults[key] || '');
@@ -1748,9 +1751,9 @@ function _flightFollowReadConfigMap_() {
   return out;
 }
 
-function _toolsDutyReadConfigMap_() {
+function _toolsDutyReadConfigMap_(spreadsheet) {
   var out = _toolsDutyConfigDefaults_();
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet();
   var cfgSheet = getRequiredSheet_(ss, APP_SHEETS.SCHED_CONFIG || 'SCHED_Config', '_toolsDutyReadConfigMap_');
   var cfg = _schedulerReadConfigMap_(cfgSheet);
   Object.keys(out).forEach(function(key) {
@@ -4108,8 +4111,8 @@ function _perfValue(obj, keys, fallback) {
   return fallback;
 }
 
-function _perfTable(sheetName) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+function _perfTable(sheetName, spreadsheet) {
+  const ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet();
   const sh = ss.getSheetByName(sheetName);
   if (!sh) return { headers: [], rows: [] };
   const vals = sh.getDataRange().getValues();
@@ -4153,6 +4156,16 @@ function _interpBaseRoll(baseRows, weightKg) {
 }
 
 function _nearestMultiplier(rows, keyNames, target, valueNames, fallback) {
+  if (keyNames.length === 1 && keyNames[0] === 'HUMIDITY') {
+    const categories = rows.filter(r => /^(LESS|MORE) THAN 80%$/i.test(String(r.HUMIDITY || '').trim()));
+    if (categories.length) {
+      const label = target < 80 ? 'LESS THAN 80%' : 'MORE THAN 80%';
+      const row = categories.find(r => String(r.HUMIDITY).trim().toUpperCase() === label);
+      const factor = row && Number(row.HUMIDITY_FACTOR);
+      if (!Number.isFinite(factor) || factor <= 0) throw new Error('Missing humidity factor: ' + label);
+      return factor;
+    }
+  }
   const points = [];
   rows.forEach(r => {
     const keyRaw = _perfValue(r, keyNames, '');
@@ -4196,7 +4209,7 @@ function _slopeLookupTarget(rows, slopeAbsPercent) {
 
 function _surfaceMultiplier(rows, surfaceText, valueNames, fallback) {
   const key = _perfNorm(surfaceText || '');
-  if (!key) return fallback || 1;
+  if (!key) return NaN;
 
   for (let i = 0; i < rows.length; i++) {
     const rowSurface = _perfNorm(_perfValue(rows[i], ['SURFACE'], ''));
@@ -4207,7 +4220,7 @@ function _surfaceMultiplier(rows, surfaceText, valueNames, fallback) {
     }
   }
 
-  return fallback || 1;
+  return NaN;
 }
 
 function _perfAircraftTypeKey_(value) {
@@ -4469,6 +4482,7 @@ function _runwayDbFindCols_(headers) {
     length: find('LENGTH_OFFICIAL', 'LENGTH_METERS', 'LENGTH_M'),
     width: find('WIDTH_OFFICIAL', 'WIDTH_METERS', 'WIDTH_M'),
     surface: find('SURFACE_ACTUAL', 'SURFACE_OFFICIAL', 'SURFACE'),
+    officialSurface: find('SURFACE', 'SURFACE_OFFICIAL', 'SURFACE_ACTUAL'),
     elevation: find('ELEVATION', 'ALT_FEET', 'ELEVATION_FT')
   };
 }
@@ -4487,7 +4501,7 @@ function _dbAirportOfficialSnapshot_(row, cols) {
   return {
     lengthM: Number(row[cols.length] || 0) || 0,
     widthM: Number(row[cols.width] || 0) || 0,
-    surface: String(row[cols.surface] || '').trim(),
+    surface: String(row[cols.officialSurface] || row[cols.surface] || '').trim(),
     headingDeg: Number(row[cols.heading] || 0) || 0
   };
 }
@@ -4860,12 +4874,12 @@ function _mxAddYearsIso_(isoDate, years) {
   return _mxIsoDate_(dt);
 }
 
-function _mxPlannedFlightHoursNextMonths_(aircraftReg, monthsAhead) {
+function _mxPlannedFlightHoursNextMonths_(aircraftReg, monthsAhead, spreadsheet) {
   var reg = String(aircraftReg || '').trim().toUpperCase();
   var horizonMonths = Number(monthsAhead);
   if (!reg || !isFinite(horizonMonths) || horizonMonths <= 0) return 0;
 
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet();
   var sheet = getRequiredSheet_(ss, APP_SHEETS.DISPATCH, '_mxPlannedFlightHoursNextMonths_');
   var data = sheet.getDataRange().getValues();
   if (!data || data.length < 2) return 0;
@@ -4902,7 +4916,7 @@ function _mxPlannedFlightHoursNextMonths_(aircraftReg, monthsAhead) {
   return Number(total.toFixed(1));
 }
 
-function _mxPlannedFlightHoursBetweenDates_(aircraftReg, startIsoDate, endIsoDate) {
+function _mxPlannedFlightHoursBetweenDates_(aircraftReg, startIsoDate, endIsoDate, spreadsheet) {
   var reg = String(aircraftReg || '').trim().toUpperCase();
   var start = String(startIsoDate || '').trim();
   var end = String(endIsoDate || '').trim();
@@ -4912,7 +4926,7 @@ function _mxPlannedFlightHoursBetweenDates_(aircraftReg, startIsoDate, endIsoDat
   var endDate = new Date(end + 'T23:59:59');
   if (isNaN(startDate.getTime()) || isNaN(endDate.getTime()) || endDate < startDate) return 0;
 
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet();
   var sheet = getRequiredSheet_(ss, APP_SHEETS.DISPATCH, '_mxPlannedFlightHoursBetweenDates_');
   var data = sheet.getDataRange().getValues();
   if (!data || data.length < 2) return 0;
@@ -4943,7 +4957,7 @@ function _mxPlannedFlightHoursBetweenDates_(aircraftReg, startIsoDate, endIsoDat
   return Number(total.toFixed(1));
 }
 
-function _mxCurrentOrForecastHoursToInsp_(aircraftRow, monthsAhead, nextInspectionDate) {
+function _mxCurrentOrForecastHoursToInsp_(aircraftRow, monthsAhead, nextInspectionDate, ss) {
   var current = aircraftRow && isFinite(Number(aircraftRow.hoursToInsp)) ? Number(aircraftRow.hoursToInsp) : null;
   var reg = aircraftRow && aircraftRow.reg ? String(aircraftRow.reg).trim().toUpperCase() : '';
   var planned = 0;
@@ -4951,9 +4965,9 @@ function _mxCurrentOrForecastHoursToInsp_(aircraftRow, monthsAhead, nextInspecti
   var inspectionDate = String(nextInspectionDate || '').trim();
   var todayIso = _mxIsoDate_(new Date());
   if (inspectionDate) {
-    planned = _mxPlannedFlightHoursBetweenDates_(reg, todayIso, inspectionDate);
+    planned = _mxPlannedFlightHoursBetweenDates_(reg, todayIso, inspectionDate, ss);
   } else {
-    planned = _mxPlannedFlightHoursNextMonths_(reg, monthsAhead);
+    planned = _mxPlannedFlightHoursNextMonths_(reg, monthsAhead, ss);
   }
   if (current !== null) plannedRemaining = Number((current - planned).toFixed(1));
   return {
@@ -4994,8 +5008,8 @@ function _mxNextId_(sequenceKey, prefix) {
   }
 }
 
-function _mxAircraftTachByReg_() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+function _mxAircraftTachByReg_(spreadsheet) {
+  var ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet();
   var sh = getRequiredSheet_(ss, APP_SHEETS.AIRCRAFT, '_mxAircraftTachByReg_');
   var data = sh.getDataRange().getValues();
   if (!data || data.length < 2) return {};
@@ -5013,8 +5027,8 @@ function _mxAircraftTachByReg_() {
   return out;
 }
 
-function _mxLatestLogByAssignment_() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+function _mxLatestLogByAssignment_(spreadsheet) {
+  var ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet();
   var sh = getRequiredSheet_(ss, APP_SHEETS.MAINT_LOG, '_mxLatestLogByAssignment_');
   var data = sh.getDataRange().getValues();
   if (!data || data.length < 2) return {};

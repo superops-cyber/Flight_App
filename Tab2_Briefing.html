@@ -397,7 +397,8 @@
 #briefing-content .brief-total-box b { color: #fff; font-size: 1.23rem; text-align: center; display: block; }
 #briefing-content .leg-inputs .fieldbox input[readonly] { pointer-events: none; }
 
-#briefing-content .fuel-airframe-wrap { margin-top: 0; background: transparent; border: none; padding: 0; }
+#briefing-content .fuel-airframe-wrap { grid-column: span 5; margin-top: 0; background: transparent; border: none; padding: 0; }
+#briefing-content .brief-entry-grid > .brief-startup-row { grid-column: 1 / -1; }
 #briefing-content .fuel-airframe-title { display: none; }
 #briefing-content .fuel-wing-row {
   display: grid;
@@ -1201,8 +1202,8 @@ window.briefOpenTankKeypad_ = function(btnEl, label) {
     decimal: false,
     onApply: function(v) {
       hiddenInput.value = v;
-      btnEl.textContent = String(v || '');
       calculateBriefFuelTally();
+      btnEl.textContent = String(hiddenInput.value || '');
     }
   });
 };
@@ -1572,12 +1573,7 @@ window.setupBriefing = function(mission) {
             <button type="button" class="brief-startup-btn" data-tank-key="AMBOS" onclick="briefSetStartupTank_('AMBOS', this)">AMBOS</button>
           </div>` : ''}
           <input type="hidden" id="brief_startup_tank" value="">
-          <div id="brief-fuel-total-box" class="brief-total-box">
-            <label>Total</label>
-            <b id="brief-fuel-tally" data-launch="${launchFuel}">0L</b>
-          </div>
         </div>
-        <div id="brief-fuel-warning" class="brief-warning-inline">⚠ Fuel below planned</div>
         <div class="brief-note">Tap each box to enter values. Double-tap LM or RM to choose startup tank. If available, AMBOS can be selected from the startup row. Use LOAD AIRCRAFT to continue to W&amp;B.</div>
       </div>
     </div>
@@ -1599,9 +1595,9 @@ window.setupBriefing = function(mission) {
     updatedAt: new Date().toISOString()
   };
   window.briefRefreshStartupTankUi_();
-  calculateBriefFuelTally();
   // Restore any previously entered fuel values (survives tab switches)
   window.briefHydrateFuelInputs_();
+  calculateBriefFuelTally();
   window.bindBriefingInteractions_();
 };
 
@@ -1798,7 +1794,6 @@ window.tab2LoadAircraftThenAdvance = function() {
 };
 
 </script>
-
 
 
 

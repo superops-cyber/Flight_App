@@ -1,9 +1,13 @@
 function exportOfflineMissionPackage(windowDays) {
+  return _exportOfflineMissionPackageFromSpreadsheet_(SpreadsheetApp.getActiveSpreadsheet(), windowDays);
+}
+
+function _exportOfflineMissionPackageFromSpreadsheet_(ss, windowDays, syncActor) {
   var days = Number(windowDays);
   if (days !== 7 && days !== 14) throw new Error('Offline download window must be 7 or 14 days.');
   var email = String(Session.getActiveUser().getEmail() || '').trim().toLowerCase();
   if (!email) throw new Error('Offline download requires an authenticated organizational account.');
-  var staffRows = _toolsLoadStaffRows_();
+  var staffRows = _toolsLoadStaffRowsFromSpreadsheet_(ss);
   console.log('Staff records loaded: ' + staffRows.length);
 console.log('Matching email records: ' +
   staffRows.filter(function(person) {
@@ -28,7 +32,6 @@ console.log('Matching staff active status: ' +
   if (staff.length !== 1) throw new Error('Offline download requires one active staff record for your account.');
   var person = staff[0];
   var canCoordinate = _toolsSupervisorLike_(person);
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
   var timeZone = ss.getSpreadsheetTimeZone();
   var now = new Date();
   var fromDate = Utilities.formatDate(now, timeZone, 'yyyy-MM-dd');
@@ -170,9 +173,9 @@ console.log('Matching staff active status: ' +
   var settings = null;
   if (!issues.length) {
     try {
-      startup = _getPilotStartupDataReadOnly_();
+      startup = _getPilotStartupDataReadOnly_(ss);
       if (!startup || startup.error) throw new Error(startup && startup.error || 'Startup data unavailable');
-      var config = _toolsDutyReadConfigMap_();
+      var config = _toolsDutyReadConfigMap_(ss);
       settings = {};
       Object.keys(config).filter(function(key) {
         return /^PASSENGER_TERMS_/.test(key) || key === 'DUTY_LANDING_THRESHOLD_KTS' || key === 'DUTY_TOUCH_AND_GO_CONFIRM_KTS';
@@ -191,6 +194,15 @@ console.log('Matching staff active status: ' +
     exportedAt: now.toISOString(),
     exportedFor: email,
     window: { days: days, fromDate: fromDate, toDateExclusive: toDate, timeZone: timeZone },
+    // Authoritative Dispatch inventory: every mission currently scheduled, regardless of
+    // window or eligibility. Lets the PWA distinguish a cancelled (deleted) mission from
+    // one merely outside the downloaded window or excluded by filtering.
+    dispatchMissionIds: Object.keys(groups).sort(),
+    dispatchMissionIdentities: Object.keys(groups).reduce(function(inventory, id) {
+      try { inventory[id] = _missionCreationIdFromRows_(groups[id]); }
+      catch (error) { issues.push('Mission creation identity ' + id + ': ' + error.message); }
+      return inventory;
+    }, Object.create(null)),
     missions: [],
     references: {
       startup: startup, operationalSettings: settings,
@@ -246,7 +258,8 @@ console.log('Matching staff active status: ' +
   candidates.forEach(function(id) {
     var missing = issues.slice();
     var rows = groups[id];
-    var entry = { id: id, sourceRevision: _offlinePackageDigest_(rows), summary: null, detail: null, legs: {} };
+    var entry = { id: id, missionCreationId: pack.dispatchMissionIdentities[id],
+      sourceRevision: _offlinePackageDigest_(rows), summary: null, detail: null, legs: {} };
     function check(ok, message) { if (!ok) missing.push(message); }
     function attempt(label, action) {
       try { return action(); } catch (error) { missing.push(label + ': ' + error.message); return null; }
@@ -259,7 +272,7 @@ console.log('Matching staff active status: ' +
           if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Expected Dispatch JSON object');
         });
       });
-      var mission = attempt('Mission ' + id, function() { return getMissionById(id); });
+      var mission = attempt('Mission ' + id, function() { return _getMissionByIdFromSpreadsheet_(ss, id); });
       entry.detail = mission;
       check(mission && Array.isArray(mission.legs) && mission.legs.length === rows.length, 'Missing mission details or flight legs');
       if (mission && Array.isArray(mission.legs)) {
@@ -307,7 +320,7 @@ console.log('Matching staff active status: ' +
           })), 'Missing/invalid source envelope coordinates: ' + type);
         if (type && !refs.envelopes[type] && !envelopeErrors[type]) {
           try {
-            var envelope = getWbEnvelopeByAircraft(reg);
+            var envelope = _getWbEnvelopeFromSpreadsheet_(ss, reg);
             if (!_offlinePackageEnvelopeValid_(envelope.envelopeData)) throw new Error('Invalid CG polygon');
             refs.envelopes[type] = envelope.envelopeData;
           } catch (error) { envelopeErrors[type] = error.message; }
@@ -329,7 +342,6 @@ console.log('Matching staff active status: ' +
         [
           [['DA_FT', 'DA'], ['TO_MULTIPLIER', 'LDG_MULTIPLIER']],
           [['WIND_KTS', 'WIND'], ['TAKEOFF_HEAD', 'TAKEOFF_TAIL', 'LANDING_HEAD', 'LANDING_TAIL']],
-          [['HUMIDITY'], ['HUMIDITY_FACTOR']],
           [['FLAP_SETTING'], ['FLAP_FACTOR']],
           [['SLOPE'], ['TAKEOFF_UP', 'TAKEOFF_DOWN', 'LANDING_UP', 'LANDING_DOWN']]
         ].forEach(function(group) {
@@ -339,6 +351,17 @@ console.log('Matching staff active status: ' +
             }), 'Missing calculation reference: ' + group[0].join('/') + ' -> ' + valueColumn);
           });
         });
+        var humidityCategories = ['LESS THAN 80%', 'MORE THAN 80%'];
+        var categoricalHumidity = performance.perfRows.some(function(row) {
+          return humidityCategories.indexOf(String(row.HUMIDITY || '').trim().toUpperCase()) >= 0;
+        });
+        check(categoricalHumidity ? humidityCategories.every(function(label) {
+          return performance.perfRows.some(function(row) {
+            return String(row.HUMIDITY || '').trim().toUpperCase() === label && _offlinePackagePositive_(row.HUMIDITY_FACTOR);
+          });
+        }) : performance.perfRows.some(function(row) {
+          return _offlinePackageFinite_(row.HUMIDITY) && _offlinePackagePositive_(row.HUMIDITY_FACTOR);
+        }), 'Missing calculation reference: HUMIDITY -> HUMIDITY_FACTOR');
         var legIds = Object.create(null);
         mission.legs.forEach(function(leg) {
           var fid = String(leg.flightLegId || '').trim();
@@ -347,9 +370,24 @@ console.log('Matching staff active status: ' +
           legIds[fid] = true;
           var dispatchLeg = rows.find(function(row) { return String(row[DISPATCH_COL.FLIGHT_ID]).trim() === fid; });
           var dispatchStatus = String(dispatchLeg && dispatchLeg[DISPATCH_COL.STATUS] || '').trim().toUpperCase();
-          var legData = { dispatchStatus: dispatchStatus, wb: null, wbConfigurationRef: '', envelopeRef: type, route: null, flightLog: null, performanceSetupRefs: [] };
+          var legData = { dispatchStatus: dispatchStatus, missionCreationId: entry.missionCreationId || '',
+            wb: null, wbConfigurationRef: '', envelopeRef: type, route: null, flightLog: null, performanceSetupRefs: [] };
+          legData.authorizedFor = [dispatchLeg[DISPATCH_COL.PILOT], dispatchLeg[DISPATCH_COL.COPILOT]].some(function(value) {
+            var name = String(value || '').trim().toLowerCase();
+            return name && (name === email || (name === String(person.staffName || '').trim().toLowerCase()
+              && staffRows.filter(function(staff) {
+                return staff.active && String(staff.staffName || '').trim().toLowerCase() === name;
+              }).length === 1));
+          }) ? email : '';
+          if (syncActor && legData.authorizedFor) {
+            try {
+              legData.syncRevision = _offlineSyncBaseline_(ss, syncActor, fid).revision;
+            } catch (error) {
+              console.warn('Synchronization metadata unavailable for ' + fid + ': ' + error.message);
+            }
+          }
           entry.legs[fid] = legData;
-          var wb = attempt('W&B ' + fid, function() { return initializeWB(fid); });
+          var wb = attempt('W&B ' + fid, function() { return _initializeWBFromSpreadsheet_(ss, fid); });
           if (wb) {
             check(wb.flightId === fid && String(wb.aircraft).toUpperCase() === reg, 'W&B aircraft/leg mismatch: ' + fid);
             check(Array.isArray(wb.items) && wb.items.length && wb.seats && Object.keys(wb.seats).length
@@ -370,7 +408,7 @@ console.log('Matching staff active status: ' +
             delete wb.envelopeData;
             legData.wb = wb;
           }
-          var route = attempt('Route ' + fid, function() { return getFlightRouteData(fid); });
+          var route = attempt('Route ' + fid, function() { return _getFlightRouteDataFromSpreadsheet_(ss, fid); });
           legData.route = route;
           check(route && route.from === leg.from && route.to === leg.to, 'Missing/mismatched route: ' + fid);
           (route && route.waypoints || []).forEach(function(point) {
@@ -381,17 +419,24 @@ console.log('Matching staff active status: ' +
               return String(airport.icao).trim().toUpperCase() === key && _offlinePackageCoordinatesValid_(airport.lat, airport.lon);
             }), 'Missing/invalid route waypoint: ' + key);
           });
-          legData.flightLog = attempt('Flight log ' + fid, function() { return getFlightLogData(fid); });
+          legData.flightLog = attempt('Flight log ' + fid, function() { return _getFlightLogDataFromSpreadsheet_(ss, fid); });
+          var sourceLogs = tables[APP_SHEETS.LOG_FLIGHTS].objects.filter(function(row) {
+            return String(row.FLIGHT_ID || '').trim() === fid;
+          });
+          check(sourceLogs.length <= 1, 'Duplicate flight-log baselines: ' + fid);
           if (legData.flightLog) {
             check(String(legData.flightLog.flightLegId).trim() === fid, 'Flight-log leg mismatch: ' + fid);
+            leg.airborne = legData.flightLog.airborne || null;
+            leg.landed = legData.flightLog.landed || null;
             attempt('Flight-log JSON ' + fid, function() {
               var load = JSON.parse(legData.flightLog.actualLoadJSON || '{}');
               if (!load || typeof load !== 'object' || Array.isArray(load)) throw new Error('Expected load JSON object');
             });
           } else {
-            check(!tables[APP_SHEETS.LOG_FLIGHTS].objects.some(function(row) { return String(row.FLIGHT_ID).trim() === fid; })
-              && dispatchStatus === 'APPROVED'
-              && !/^(IN-FLIGHT|IN FLIGHT|DEPARTED|COMPLETE)$/.test(String(leg.logStatus).toUpperCase()), 'Missing existing flight-log baseline: ' + fid);
+            check(!sourceLogs.length
+              && String(leg.logStatus || 'PENDING').toUpperCase() === 'PENDING'
+              && !/^(FLOWN|COMPLETE|COMPLETED)$/.test(dispatchStatus)
+              && !leg.bracesRelease && !leg.onBlocks, 'Missing existing flight-log baseline: ' + fid);
           }
           [leg.from, leg.to].forEach(function(icao) {
             var code = String(icao || '').trim().toUpperCase();
@@ -401,7 +446,7 @@ console.log('Matching staff active status: ' +
             }), 'Missing airport/coordinates: ' + code);
             if (!refs.performanceSetups[key] && !performanceErrors[key]) {
               try {
-                var setup = getPerformanceSetup(code, type);
+                var setup = _getPerformanceSetupFromSpreadsheet_(ss, code, type);
                 if (!setup || !setup.runways || !setup.runways.length || !setup.runways.every(function(runway) {
                   return runway.rwyIdent && _offlinePackagePositive_(runway.length) && runway.surface;
                 })) throw new Error('Missing/invalid runway setup');
@@ -432,7 +477,11 @@ console.log('Matching staff active status: ' +
         var flown = mission.legs.filter(function(leg) {
           return leg.logStatus === 'COMPLETE' || /^(FLOWN|COMPLETE|COMPLETED)$/.test(entry.legs[leg.flightLegId].dispatchStatus);
         }).length;
-        var status = flown > 0 ? flown + ' OF ' + mission.legs.length + ' LEGS' : mission.status;
+        var started = flown > 0 || mission.legs.some(function(leg) {
+          return !!leg.airborne || /^(IN-FLIGHT|IN FLIGHT)$/.test(String(leg.logStatus).toUpperCase());
+        }) || rows.some(function(row) { return /^(IN-FLIGHT|IN FLIGHT|DEPARTED)$/.test(String(row[DISPATCH_COL.STATUS]).toUpperCase()); });
+        var status = flown === mission.legs.length ? 'COMPLETE' : (started ? 'IN-FLIGHT' : 'APPROVED');
+        mission.status = status;
         entry.summary = {
           id: id, date: mission.date, acft: reg, pilot: mission.pilot, status: status,
           from: mission.legs[0] && mission.legs[0].from,
@@ -447,10 +496,12 @@ console.log('Matching staff active status: ' +
     pack.completeness.missionResults.push({ missionId: id, ready: missing.length === 0, missing: Array.from(new Set(missing)) });
   });
   // A package must not combine records from different revisions of Sheets.
+  pack.dispatchInventoryAuthoritative = true;
   Object.keys(tables).forEach(function(name) {
     var current = ss.getSheetByName(name);
     if (!current || JSON.stringify(current.getDataRange().getValues()) !== tables[name].snapshot) {
       pack.completeness.errors.push('Source changed during export: ' + name + '. Download again.');
+      pack.dispatchInventoryAuthoritative = false;
     }
   });
   if (pack.completeness.errors.length) {

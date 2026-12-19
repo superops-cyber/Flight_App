@@ -742,8 +742,122 @@ function getToolsSheetRecordByKey(kind, keyHeader, keyValue) {
   }
 }
 
+function _airportRegistrationRunway_(value) {
+  var match = String(value == null ? '' : value).trim().toUpperCase().match(/^(\d{1,2})([LCR]?)$/);
+  if (!match || Number(match[1]) < 1 || Number(match[1]) > 36) throw new Error('Cabeceira inválida. Use 01 a 36, com L, C ou R opcional.');
+  return String(Number(match[1])).padStart(2, '0') + match[2];
+}
+
+function _airportRegistrationRows_(headers, existing, payload) {
+  var normalized = headers.map(_toolsNormHeader_);
+  function column(aliases) {
+    for (var i = 0; i < aliases.length; i++) {
+      var index = normalized.indexOf(aliases[i]);
+      if (index >= 0) return index;
+    }
+    throw new Error('DB_Airports não possui coluna obrigatória: ' + aliases.join(' / '));
+  }
+  var c = {
+    code: column(['ICAO']), name: column(['NOME', 'NAME', 'AIRPORT_NAME', 'RUNWAY_NAME']),
+    lat: column(['LATITUDE', 'LAT']), lon: column(['LONGITUDE', 'LON', 'LNG']),
+    infrastructure: column(['INFRASTRUCTURE', 'INFRASTRUCTURE_TYPE', 'INFRA_TYPE', 'INFRA', 'INFRAESTRUTURA']),
+    runway: column(['RWY_IDENT', 'RWY', 'RUNWAY', 'RUNWAY_DESIGNATOR']),
+    surface: column(['SURFACE', 'SURFACE_OFFICIAL']),
+    elevation: column(['ELEVATION', 'ELEVATION_FT', 'ALT_FEET']),
+    length: column(['LENGTH_OFFICIAL', 'RUNWAY_LENGTH', 'LENGTH_M']),
+    width: column(['WIDTH_OFFICIAL', 'RUNWAY_WIDTH', 'WIDTH_M'])
+  };
+  var heading = normalized.indexOf('RUNWAY_HEADING');
+  if (heading < 0) heading = normalized.indexOf('HEADING');
+  var known = normalized.indexOf('KNOWN_FEATURES');
+  var code = String(payload && payload.code || '').trim().toUpperCase();
+  var name = String(payload && payload.name || '').trim();
+  var infrastructure = String(payload && payload.infrastructure || '').trim().toUpperCase();
+  if (!/^[A-Z0-9][A-Z0-9_-]{1,19}$/.test(code)) throw new Error('Código do aeródromo inválido.');
+  if (!name || /^[=+\-@]/.test(name)) throw new Error('Nome do aeródromo inválido.');
+  if (infrastructure !== 'LAND' && infrastructure !== 'WATER') throw new Error('Selecione Land ou Water.');
+  function number(value, label, min, max) {
+    if (value == null || (typeof value !== 'string' && typeof value !== 'number') ||
+        (typeof value === 'string' && !value.trim()) || !isFinite(Number(value))) throw new Error(label + ' inválido.');
+    var n = Number(value);
+    if (n < min || n > max) throw new Error(label + ' fora do intervalo permitido.');
+    return n;
+  }
+  var lat = number(payload.latitude, 'Latitude', -90, 90);
+  var lon = number(payload.longitude, 'Longitude', -180, 180);
+  var elev = number(payload.elevation, 'Elevação', -2000, 30000);
+  var groups = payload.runways;
+  if (!Array.isArray(groups) || !groups.length) throw new Error('Informe pelo menos uma pista.');
+  var allowed = ['Asphalt', 'Firm Turf', 'Short Grass', 'Grass to 6"', 'Long Grass', 'Rough', 'Mud', 'Sand'];
+  var used = {};
+  existing.slice(1).forEach(function(row) {
+    if (String(row[c.code] || '').trim().toUpperCase() !== code) return;
+    String(row[c.runway] || '').split(/[,\/]/).forEach(function(raw) {
+      if (!String(raw).trim()) return;
+      try { used[_airportRegistrationRunway_(raw)] = true; }
+      catch (error) { throw new Error('Cabeceira existente não reconhecida para ' + code + '.'); }
+    });
+  });
+  var rows = [];
+  groups.forEach(function(group) {
+    var surface = infrastructure === 'WATER' ? 'WATER' : String(group.surface || '').trim();
+    if (infrastructure === 'LAND' && allowed.indexOf(surface) < 0) throw new Error('Tipo de superfície inválido.');
+    var length = number(group.length, 'Comprimento', 0.01, 100000);
+    var width = number(group.width, 'Largura', 0.01, 10000);
+    var runways = String(group.designations || '').split(',');
+    runways.forEach(function(raw) {
+      var ident = _airportRegistrationRunway_(raw);
+      if (used[ident]) throw new Error('Cabeceira já cadastrada ou repetida: ' + code + ' ' + ident);
+      used[ident] = true;
+      var row = headers.map(function() { return ''; });
+      row[c.code] = code; row[c.name] = name; row[c.lat] = lat; row[c.lon] = lon;
+      row[c.infrastructure] = infrastructure; row[c.runway] = ident; row[c.surface] = surface;
+      row[c.elevation] = elev; row[c.length] = length; row[c.width] = width;
+      if (heading >= 0) row[heading] = Number(ident.slice(0, 2)) * 10;
+      if (infrastructure === 'WATER' && known >= 0) {
+        row[known] = JSON.stringify({ waterRunway: true, midpoint: { lat: lat, lon: lon },
+          runwayLengthM: length, runwayWidthM: width, source: 'dispatch_registration' });
+      }
+      rows.push(row);
+    });
+  });
+  return { rows: rows, runwayColumn: c.runway };
+}
+
+function registerDispatchAirport(payload) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) return { success: false, error: 'Outro cadastro está em andamento. Tente novamente.' };
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sh = getRequiredSheet_(ss, APP_SHEETS.AIRPORTS, 'registerDispatchAirport');
+    var existing = sh.getDataRange().getValues();
+    if (!existing.length) throw new Error('DB_Airports não possui cabeçalhos.');
+    var result = _airportRegistrationRows_(existing[0], existing, payload);
+    var firstRow = sh.getLastRow() + 1;
+    sh.getRange(firstRow, result.runwayColumn + 1, result.rows.length, 1).setNumberFormat('@');
+    sh.getRange(firstRow, 1, result.rows.length, existing[0].length).setValues(result.rows);
+    var warnings = [];
+    for (var i = 0; i < result.rows.length; i++) {
+      try {
+        var photo = _toolsEnsureAirportPhotoFolderForRow_(sh, existing[0], firstRow + i);
+        if (!photo || !photo.success) warnings.push((photo && photo.error) || 'Pasta de fotos indisponível.');
+      } catch (photoError) {
+        warnings.push(photoError && photoError.message ? photoError.message : String(photoError));
+      }
+    }
+    return { success: true, rowsCreated: result.rows.length, warnings: warnings };
+  } catch (error) {
+    return { success: false, error: error && error.message ? error.message : String(error) };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 function addToolsSheetRecord(kind, payload) {
   try {
+    if (String(kind || '').toLowerCase() === 'airports') {
+      return { success: false, error: 'Use o formulário de cadastro de aeródromos.' };
+    }
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var sheetName = _toolsSheetNameFromKind_(kind);
     var sh = getRequiredSheet_(ss, sheetName, 'addToolsSheetRecord');
@@ -1445,7 +1559,11 @@ function getLessonEvalHistory(payload) {
 }
 
 function releaseBrakes(payload) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  return _releaseBrakes_(payload);
+}
+
+function _releaseBrakes_(payload, sync) {
+  const ss = sync ? sync.ss : SpreadsheetApp.getActiveSpreadsheet();
   const logSheet = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS);
   const dispatchSheet = ss.getSheetByName(APP_SHEETS.DISPATCH);
 
@@ -1464,7 +1582,7 @@ function releaseBrakes(payload) {
   const riskTotal = parseInt(payload && payload.riskTotal, 10);
   if (isNaN(riskTotal)) throw new Error('releaseBrakes: riskTotal is required');
 
-  const now = new Date();
+  const now = sync ? sync.at : new Date();
 
   // LOG_Flights: Column Q = 17 (TO Risk Matrix), Column R = 18 (Brakes Release)
   const logData = logSheet.getDataRange().getValues();
@@ -1542,13 +1660,15 @@ function releaseBrakes(payload) {
   let dispatchRowsUpdated = 0;
   for (let j = 1; j < dispatchData.length; j++) {
     if (String(dispatchData[j][DISPATCH_COL.MISSION_ID] || '').trim() === missionId) {
-      dispatchSheet.getRange(j + 1, DISPATCH_COL.STATUS + 1).setValue('In-Flight');
+      if (!sync || String(dispatchData[j][DISPATCH_COL.STATUS]).toUpperCase() !== 'FLOWN') {
+        dispatchSheet.getRange(j + 1, DISPATCH_COL.STATUS + 1).setValue('In-Flight');
+      }
       dispatchRowsUpdated++;
     }
   }
-  invalidateScheduledMissionsCache_();
+  if (!sync) invalidateScheduledMissionsCache_();
 
-  const chatResult = _sendDispatchPreviewToChat(
+  const chatResult = sync ? null : _sendDispatchPreviewToChat(
     payload && payload.chatMessage,
     payload && payload.webhookUrl
   );
@@ -1565,7 +1685,11 @@ function releaseBrakes(payload) {
 }
 
 function recordAirborne(payload) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  return _recordAirborne_(payload);
+}
+
+function _recordAirborne_(payload, sync) {
+  const ss = sync ? sync.ss : SpreadsheetApp.getActiveSpreadsheet();
   const logSheet = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS);
   if (!logSheet) throw new Error("Sheet 'LOG_Flights' not found.");
 
@@ -1591,7 +1715,11 @@ function recordAirborne(payload) {
 }
 
 function recordLanded(payload) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  return _recordLanded_(payload);
+}
+
+function _recordLanded_(payload, sync) {
+  const ss = sync ? sync.ss : SpreadsheetApp.getActiveSpreadsheet();
   const logSheet = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS);
   if (!logSheet) throw new Error("Sheet 'LOG_Flights' not found.");
 
@@ -1612,13 +1740,17 @@ function recordLanded(payload) {
 
   const ts = payload && payload.landed ? new Date(payload.landed) : new Date();
   logSheet.getRange(rowIdx, LOG_FLIGHT_COL.LANDED + 1).setValue(ts);
-  const syncRes = _syncDispatchMissionStatusForFlightLeg_(flightLegId);
+  const syncRes = _syncDispatchMissionStatusForFlightLeg_(flightLegId, sync);
 
   return { success: true, flightLegId: flightLegId, landed: ts.toISOString(), missionStatus: syncRes };
 }
 
 function clearAutoLoggedLanded(payload) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  return _clearAutoLoggedLanded_(payload);
+}
+
+function _clearAutoLoggedLanded_(payload, sync) {
+  const ss = sync ? sync.ss : SpreadsheetApp.getActiveSpreadsheet();
   const logSheet = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS);
   if (!logSheet) throw new Error("Sheet 'LOG_Flights' not found.");
 
@@ -1638,12 +1770,16 @@ function clearAutoLoggedLanded(payload) {
   if (rowIdx < 0) throw new Error('clearAutoLoggedLanded: flight not found in LOG_Flights: ' + flightLegId);
 
   logSheet.getRange(rowIdx, LOG_FLIGHT_COL.LANDED + 1).setValue('');
-  const syncRes = _syncDispatchMissionStatusForFlightLeg_(flightLegId);
+  const syncRes = _syncDispatchMissionStatusForFlightLeg_(flightLegId, sync);
   return { success: true, flightLegId: flightLegId, landed: '', missionStatus: syncRes };
 }
 
 function recordTouchAndGo(payload) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  return _recordTouchAndGo_(payload);
+}
+
+function _recordTouchAndGo_(payload, sync) {
+  const ss = sync ? sync.ss : SpreadsheetApp.getActiveSpreadsheet();
   const logSheet = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS);
   if (!logSheet) throw new Error("Sheet 'LOG_Flights' not found.");
 
@@ -1681,9 +1817,13 @@ function recordTouchAndGo(payload) {
 }
 
 function saveTakeoffRollToLog(flightId, rollPayload) {
+  return _saveTakeoffRollToLog_(flightId, rollPayload);
+}
+
+function _saveTakeoffRollToLog_(flightId, rollPayload, sync) {
   if (!flightId) throw new Error('saveTakeoffRollToLog: flightId is required');
 
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ss = sync ? sync.ss : SpreadsheetApp.getActiveSpreadsheet();
   const logSheet = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS);
   if (!logSheet) throw new Error("Sheet 'LOG_Flights' not found.");
 
@@ -1740,12 +1880,16 @@ function saveTakeoffRollToLog(flightId, rollPayload) {
 }
 
 function getPerformanceSetup(icao, aircraftType) {
+  return _getPerformanceSetupFromSpreadsheet_(SpreadsheetApp.getActiveSpreadsheet(), icao, aircraftType);
+}
+
+function _getPerformanceSetupFromSpreadsheet_(ss, icao, aircraftType) {
   const airportCode = String(icao || '').trim().toUpperCase();
   const aircraftTypeKey = _perfAircraftTypeKey_(aircraftType);
 
-  const aptTable = _perfTable('DB_Airports');
-  const baseTable = _perfTable('Aircraft_Roll_Numbers');
-  const perfTable = _perfTable('Performance_Multipliers');
+  const aptTable = _perfTable('DB_Airports', ss);
+  const baseTable = _perfTable('Aircraft_Roll_Numbers', ss);
+  const perfTable = _perfTable('Performance_Multipliers', ss);
 
   const toMeters = (v) => {
     if (v == null || v === '') return 0;
@@ -1884,7 +2028,7 @@ function getPerformanceSetup(icao, aircraftType) {
         officialReference: {
           lengthM: _perfNum(officialReference.lengthM, baseLengthM) || baseLengthM,
           widthM: _perfNum(officialReference.widthM, baseWidthM) || baseWidthM,
-          surface: String(officialReference.surface || _perfValue(r, ['SURFACE_ACTUAL', 'SURFACE_OFFICIAL', 'SURFACE'], '')).trim(),
+          surface: String(officialReference.surface || _perfValue(r, ['SURFACE', 'SURFACE_OFFICIAL', 'SURFACE_ACTUAL'], '')).trim(),
           headingDeg: _perfNum(officialReference.headingDeg, explicitHeading > 0 ? explicitHeading : _runwayHeadingFromIdent(rwyIdent))
         },
         briefingCard: briefingCard,
@@ -1949,6 +2093,11 @@ function getPerformanceSetup(icao, aircraftType) {
     'TURF FIRME': 'Firm Turf',
     'TURF': 'Firm Turf'
   };
+  // The calculator selects from actual multiplier-table surfaces, not invented factors.
+  const paved = surfaceOptions.find(s => /^(ASPHALT|PAVED)$/i.test(s.trim()));
+  if (paved) ['ASFALTO', 'ASPHALTO', 'CONCRETO', 'ASFALTO CONCRETO', 'CIMENTO'].forEach(key => {
+    surfaceTranslator[key] = paved;
+  });
 
   return {
     runways: runways,
@@ -2041,6 +2190,9 @@ function calculatePerformanceRolls(payload) {
     const isWet = surfaceCondition === 'WET';
     const surfaceTo = _surfaceMultiplier(perfRows, surface, [isWet ? 'TAKEOFF_WET' : 'TAKEOFF_DRY'], 1);
     const surfaceLdg = _surfaceMultiplier(perfRows, surface, [isWet ? 'LANDING_WET' : 'LANDING_DRY'], 1);
+    if (!isFinite(surfaceTo) || !isFinite(surfaceLdg)) {
+      return { success: false, error: 'Surface multiplier unavailable. Select a supported surface and condition.' };
+    }
 
     const slopeProfile = _normalizeSlopeProfile(slopeProfileRaw, runwayLengthM, slopePercent);
 

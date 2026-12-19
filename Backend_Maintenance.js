@@ -121,10 +121,10 @@ function getMaintenanceScheduleData(payload) {
   return _mxReadScheduleData_(payload, false);
 }
 
-function _mxReadScheduleData_(payload, readOnly) {
+function _mxReadScheduleData_(payload, readOnly, spreadsheet) {
   try {
     if (readOnly) {
-      _mxValidateReadOnlyScheduleSchema_();
+      _mxValidateReadOnlyScheduleSchema_(spreadsheet);
     } else {
       _mxEnsureFrameworkSheets_();
     }
@@ -136,15 +136,15 @@ function _mxReadScheduleData_(payload, readOnly) {
     if (thresholdHours === '') thresholdHours = 10;
     if (thresholdDays === '') thresholdDays = 30;
 
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet();
     var sh = getRequiredSheet_(ss, APP_SHEETS.MAINT_ASSIGNMENTS, 'getMaintenanceScheduleData');
     var data = sh.getDataRange().getValues();
     if (!data || data.length < 2) return { success: true, rows: [], events: [], summary: { total: 0, overdue: 0, dueSoon: 0 } };
 
     var headers = data[0];
     var idx = _mxNormHeaderMap_(headers);
-    var tachByReg = _mxAircraftTachByReg_();
-    var latestLog = _mxLatestLogByAssignment_();
+    var tachByReg = _mxAircraftTachByReg_(ss);
+    var latestLog = _mxLatestLogByAssignment_(ss);
     var rows = [];
 
     for (var i = 1; i < data.length; i++) {
@@ -645,12 +645,12 @@ function getDispatchMaintenanceStatus(payload) {
   return _mxReadDispatchMaintenanceStatus_(payload, false);
 }
 
-function _mxReadDispatchMaintenanceStatus_(payload, readOnly) {
+function _mxReadDispatchMaintenanceStatus_(payload, readOnly, ss) {
   try {
     var body = (payload && typeof payload === 'object') ? payload : {};
     var aircraftReg = String(body.aircraftReg || '').trim().toUpperCase();
     var res = readOnly
-      ? _mxReadScheduleData_({ aircraftReg: aircraftReg }, true)
+      ? _mxReadScheduleData_({ aircraftReg: aircraftReg }, true, ss)
       : getMaintenanceScheduleData({ aircraftReg: aircraftReg });
     if (!res || !res.success) return { success: false, error: (res && res.error) || 'Could not load maintenance schedule.' };
     var rows = Array.isArray(res.rows) ? res.rows.slice() : [];
@@ -706,8 +706,8 @@ function _mxReadDispatchMaintenanceStatus_(payload, readOnly) {
   }
 }
 
-function _mxValidateReadOnlyScheduleSchema_() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+function _mxValidateReadOnlyScheduleSchema_(spreadsheet) {
+  var ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet();
   var required = [
     [APP_SHEETS.MAINT_ASSIGNMENTS, [
       'ASSIGNMENT_ID', 'AIRCRAFT_REG', 'TASK_CODE', 'TASK_NAME', 'CATEGORY', 'REFERENCE',

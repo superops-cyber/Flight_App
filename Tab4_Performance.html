@@ -1235,6 +1235,7 @@
       if (!payload || !result) return;
       localStorage.setItem(perfResultCacheKey_(payload), JSON.stringify({
         cachedAt: new Date().toISOString(),
+        surfaceValidated: true,
         payload: payload,
         result: result
       }));
@@ -1248,11 +1249,21 @@
       const raw = localStorage.getItem(perfResultCacheKey_(payload));
       if (!raw) return null;
       const parsed = JSON.parse(raw);
-      return parsed && parsed.result ? parsed.result : null;
+      return parsed && parsed.surfaceValidated === true && parsed.result ? parsed.result : null;
     } catch (e) {
       console.warn('Performance result cache read failed', e);
       return null;
     }
+  }
+
+  function _perfShowSurfaceError_(message) {
+    window.performanceTab4.lastPerformanceResult = null;
+    const empty = document.getElementById('perf-results-empty');
+    if (empty) { empty.style.display = ''; empty.textContent = message; }
+    const results = document.getElementById('perf-results');
+    if (results) results.style.display = 'none';
+    const trace = document.getElementById('perf-trace-panel');
+    if (trace) trace.style.display = 'none';
   }
 
   function applyPerformanceResult_(result) {
@@ -1436,6 +1447,16 @@
 
   // Interpolates multiplier if exact match not found
   function _perfNearestMultiplier_(rows, keyNames, target, valueNames, fallback) {
+    if (keyNames.length === 1 && keyNames[0] === 'HUMIDITY') {
+      const categories = (rows || []).filter(r => /^(LESS|MORE) THAN 80%$/i.test(String(r.HUMIDITY || '').trim()));
+      if (categories.length) {
+        const label = target < 80 ? 'LESS THAN 80%' : 'MORE THAN 80%';
+        const row = categories.find(r => String(r.HUMIDITY).trim().toUpperCase() === label);
+        const factor = row && Number(row.HUMIDITY_FACTOR);
+        if (!Number.isFinite(factor) || factor <= 0) throw new Error('Missing humidity factor: ' + label);
+        return factor;
+      }
+    }
     const points = [];
     (rows || []).forEach(r => {
       const keyRaw = _perfCalcValue(r, keyNames, '');
@@ -1466,7 +1487,7 @@
 
   function _perfSurfaceMultiplier_(rows, surfaceText, valueNames, fallback) {
     const key = _perfCalcKeyNorm(surfaceText || '');
-    if (!key) return fallback || 1;
+    if (!key) return NaN;
     for (let i = 0; i < (rows || []).length; i++) {
       const rowSurface = _perfCalcKeyNorm(_perfCalcValue(rows[i], ['SURFACE'], ''));
       if (!rowSurface) continue;
@@ -1475,7 +1496,7 @@
         if (!isNaN(v)) return v;
       }
     }
-    return fallback || 1;
+    return NaN;
   }
 
   function _perfDensityAltitudeFt_(elevationFt, qnhHpa, tempC) {
@@ -1575,6 +1596,9 @@
       const isWet = surfaceCondition === 'WET';
       const surfaceTo = _perfSurfaceMultiplier_(perfRows, surface, [isWet ? 'TAKEOFF_WET' : 'TAKEOFF_DRY'], 1);
       const surfaceLdg = _perfSurfaceMultiplier_(perfRows, surface, [isWet ? 'LANDING_WET' : 'LANDING_DRY'], 1);
+      if (!isFinite(surfaceTo) || !isFinite(surfaceLdg)) {
+        return { success: false, error: 'Surface multiplier unavailable. Select a supported surface and condition.' };
+      }
       const slopeProfile = _perfNormalizeSlopeProfile_(slopeProfileRaw, runwayLengthM, slopePercent);
 
       let headTailComponent = 0;
@@ -2878,6 +2902,7 @@
       const localResult = calculatePerformanceLocally_(payload, localCalcReference);
       if (!localResult || !localResult.success) {
         const failureText = String(localResult && localResult.error ? localResult.error : 'unknown');
+        if (failureText.indexOf('Surface multiplier unavailable') === 0) _perfShowSurfaceError_(failureText);
         const diagText = JSON.stringify(window.performanceTab4.lastCalcDiagnostics || {});
         console.error('[Tab4 calc failed] ' + failureText + ' | diagnostics=' + diagText);
         if (!silentMode && window.M) {
@@ -2902,6 +2927,7 @@
     google.script.run
       .withSuccessHandler(function(result) {
         if (!result || !result.success) {
+          if (result && String(result.error || '').indexOf('Surface multiplier unavailable') === 0) _perfShowSurfaceError_(result.error);
           if (!silentMode && window.M) {
             M.toast({ html: (result && result.error) ? result.error : 'Performance calculation failed', classes: 'red' });
           }

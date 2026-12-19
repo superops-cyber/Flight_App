@@ -1,0 +1,32 @@
+function pwaOfflineSyncAPI(action, args) {
+  const reads = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'exportOfflineMissionPackage', 'reconcileFlightSyncOperation'];
+  if (!reads.includes(action) && action !== 'applyFlightSyncOperation') throw new Error('Unsupported offline synchronization action.');
+  const expected = ['flightSyncReady', 'getFlightSyncReview'].includes(action) ? 0 : 1;
+  if (!Array.isArray(args) || args.length !== expected) throw new Error('Invalid synchronization argument count.');
+  const { ss, actor } = action === 'applyFlightSyncOperation' ? _offlineSyncContext_() : _offlineSyncStaffContext_();
+  const actorKey = _offlineSyncDigest_([ss.getId(), actor.email]);
+  if (action === 'exportOfflineMissionPackage') {
+    const started = Date.now();
+    const pack = _exportOfflineMissionPackageFromSpreadsheet_(ss, args[0], actor);
+    pack.syncActorKey = actorKey;
+    const json = JSON.stringify(pack);
+    const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, json, Utilities.Charset.UTF_8)
+      .map(value => ('0' + (value & 255).toString(16)).slice(-2)).join('');
+    return { json, bytes: Utilities.newBlob(json).getBytes().length, digest,
+      actorKey, generationMs: Date.now() - started };
+  }
+  if (action === 'flightSyncReady') {
+    const writesEnabled = PropertiesService.getScriptProperties().getProperty('ENABLE_OFFLINE_FLIGHT_SYNC') === '1';
+    if (writesEnabled) _offlineSyncLedger_(ss);
+    return { authenticated: true, protocol: 1, actorKey, writesEnabled, backendVersion: 'offline-api-2026.12.18.1' };
+  }
+  if (action === 'getFlightSyncBaseline') {
+    return { ..._offlineSyncBaseline_(ss, actor, args[0]), actorKey };
+  }
+  if (action === 'getFlightSyncReview') return _offlineSyncReview_(ss, actor);
+  if (args[0]?.actorKey !== actorKey) {
+    return { status: 'conflict', error: 'Queued operation has no matching authenticated account and spreadsheet binding. Review before resubmitting.' };
+  }
+  return action === 'reconcileFlightSyncOperation'
+    ? _offlineSyncReconcile_(ss, actor, args[0]) : _offlineSyncApply_(ss, actor, args[0]);
+}

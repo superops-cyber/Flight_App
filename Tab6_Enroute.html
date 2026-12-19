@@ -1375,8 +1375,20 @@
   function _enrouteGetSelectedFlapSetting_() {
     var flapEl = document.getElementById('perf-flaps') || document.getElementById('perf-flap-setting');
     var rawFlap = String(flapEl && flapEl.value || '').trim();
+    if (typeof currentTab !== 'undefined' && currentTab !== 4 &&
+        window.enroute6 && window.enroute6.flightLegId === window.activeLegFlightId &&
+        typeof _tabFieldStateKey_ === 'function') {
+      try {
+        var saved = JSON.parse(localStorage.getItem(_tabFieldStateKey_(4)) || 'null');
+        var field = saved && saved.state && (saved.state['perf-flaps'] || saved.state['perf-flap-setting']);
+        if (field && field.t === 'value') rawFlap = String(field.v == null ? '' : field.v).trim();
+      } catch (error) {
+        console.warn('Saved flap setting could not be restored:', error);
+        if (typeof _flightRecoveryMessage_ === 'function') _flightRecoveryMessage_('Saved flap setting could not be read. Verify performance before takeoff.');
+      }
+    }
     var flapValue = Number(rawFlap.replace(/[^0-9.-]/g, ''));
-    return (isFinite(flapValue) && flapValue > 0) ? flapValue : 10;
+    return (rawFlap && isFinite(flapValue) && flapValue >= 0) ? flapValue : 10;
   }
 
   function _enrouteFindMissionAircraft_() {
@@ -1417,7 +1429,8 @@
     var acftObj = _enrouteFindMissionAircraft_();
     var rollHasStarted = !!(r && (r.active || r.startTs || r.vrHit));
     var flapNow = rollHasStarted ? Number(r.flapSetting || 0) : _enrouteGetSelectedFlapSetting_();
-    var vrGoal = _enrouteResolveVrFromAircraft_(acftObj, flapNow);
+    var vrGoal = rollHasStarted && Number(r.vrKts) > 0
+      ? Number(r.vrKts) : _enrouteResolveVrFromAircraft_(acftObj, flapNow);
     if (vrGoalEl) {
       vrGoalEl.textContent = (isFinite(vrGoal) && vrGoal > 0) ? (Math.round(vrGoal) + ' kts') : '-- kts';
       vrGoalEl.title = 'Flap=' + Math.round(Number(flapNow || 0)) + ' | Aircraft=' + String((acftObj && acftObj.reg) || 'N/A');

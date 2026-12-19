@@ -2,8 +2,8 @@ function getDropdownData() {
 return _getDropdownData_(false);
 }
 
-function _getDropdownData_(readOnly) {
-const ss = SpreadsheetApp.getActiveSpreadsheet();
+function _getDropdownData_(readOnly, spreadsheet) {
+const ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet();
 getRequiredSheet_(ss, APP_SHEETS.DISPATCH, "getDropdownData");
 
 // Helper: Pure JS Date Formatter (No 'Session' calls)
@@ -69,7 +69,7 @@ const wpData = getSheetData(APP_SHEETS.WAYPOINTS);
 const routeData = getSheetData(APP_SHEETS.ROUTES);
 const pilots = getSheetData(APP_SHEETS.PILOTS);
 const checks = getSheetData(APP_SHEETS.CHECKS);
-const mxMaintenance = readOnly ? _mxReadDispatchMaintenanceStatus_({}, true) : getDispatchMaintenanceStatus({});
+const mxMaintenance = readOnly ? _mxReadDispatchMaintenanceStatus_({}, true, ss) : getDispatchMaintenanceStatus({});
 if (readOnly && (!mxMaintenance || !mxMaintenance.success)) {
   throw new Error('Offline maintenance dependency: ' + (mxMaintenance && mxMaintenance.error || 'unavailable'));
 }
@@ -121,7 +121,7 @@ if(fundRange.length > 1) {
   }).filter(f=>f);
 }
 return {
- nextId: getNextMissionId(),
+ nextId: _getNextMissionIdFromSpreadsheet_(ss),
  pilots: pilotList,
  pilotDestinationChecks: pilotDestinationChecks,
  funds: funds,
@@ -227,7 +227,7 @@ routes: routeData.vals.map((r, idx) => ({
    var currentHoursToInsp = parseFloat(r[acft.headers.indexOf("HOURS_TO_INSPECTION")]) || 0;
    var maintenance = mxMaintenance && mxMaintenance.success && mxMaintenance.byAircraft ? mxMaintenance.byAircraft[reg] : null;
    var nextInspectionDate = maintenance && maintenance.nextInspectionDate ? String(maintenance.nextInspectionDate || '').trim() : '';
-   var forecastHoursToInsp = _mxCurrentOrForecastHoursToInsp_({ reg: reg, hoursToInsp: currentHoursToInsp }, 3, nextInspectionDate);
+   var forecastHoursToInsp = _mxCurrentOrForecastHoursToInsp_({ reg: reg, hoursToInsp: currentHoursToInsp }, 3, nextInspectionDate, ss);
   var aircraftTypeRaw = String(r[acft.headers.indexOf("AIRCRAFT_TYPE")] || '').trim();
   var typeForPerformanceRaw = String(r[acft.headers.indexOf("TYPE_FOR_PERFORMANCE")] || '').trim();
   var aircraftTypeCanon = String(aircraftTypeRaw || typeForPerformanceRaw || '').trim();
@@ -301,7 +301,7 @@ routes: routeData.vals.map((r, idx) => ({
      };
  }).filter(p => p.name && p.name !== "Unknown"),
  airports: mapAirportRows(air),
- passengerConsentConfig: _passengerConsentReadConfigMap_()
+ passengerConsentConfig: _passengerConsentReadConfigMap_(ss)
 };
 } catch (e) {
 // Return a safe error object instead of crashing
@@ -315,8 +315,8 @@ function getPilotStartupData() {
   return _pilotStartupDataFromDropdown_(data);
 }
 
-function _getPilotStartupDataReadOnly_() {
-  return _pilotStartupDataFromDropdown_(_getDropdownData_(true));
+function _getPilotStartupDataReadOnly_(ss) {
+  return _pilotStartupDataFromDropdown_(_getDropdownData_(true, ss));
 }
 
 function _pilotStartupDataFromDropdown_(data) {

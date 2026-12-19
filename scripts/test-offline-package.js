@@ -138,8 +138,144 @@ function harness(tables = fixture(), email = 'pilot@example.org') {
   }
   vm.createContext(context);
   for (const file of backendFiles) vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), context, { filename: file });
-  return { context, writes, reads, export: days => context.exportOfflineMissionPackage(days) };
+  return { context, writes, reads, ss, export: days => context.exportOfflineMissionPackage(days) };
 }
+
+test('Execution API downloads the same package through explicit spreadsheet readers without active-container access or writes', () => {
+  const tables = fixture();
+  const logHeaders = tables.LOG_Flights[0];
+  for (const [index, header] of [[3, 'AIRCRAFT'], [6, 'DISTANCE_NM'], [13, 'OIL_ADDED'],
+    [14, 'BATTERY_VOLTS'], [20, 'NUMBER_LDGS']]) logHeaders[index] = header;
+  logHeaders.push('NUMBER_TOUCH_AND_GOS');
+  tables.DB_Airports[1][1] = 'São Paulo — aeroporto';
+  const assignment = { ASSIGNMENT_ID: 'inspection-api', AIRCRAFT_REG: 'PT-ONE', TASK_CODE: '100H',
+    TASK_NAME: 'Inspection', CATEGORY: 'Inspection', REFERENCE: 'Manual', DUE_MODE: 'HORAS',
+    INTERVAL_HOURS: 100, START_TACH: 100, START_DATE: '2026-10-01', ACTIVE: 'Y' };
+  tables.DB_Maint_Assignments.push(tables.DB_Maint_Assignments[0].map(header => assignment[header] ?? ''));
+  tables.DB_Maint_Log.push(['inspection-api', '2026-10-20', 120, '2026-10-20']);
+  const h = harness(tables);
+  const expected = JSON.parse(JSON.stringify(h.export(7)));
+  const activeReads = [];
+  h.context.SpreadsheetApp.getActiveSpreadsheet = () => {
+    const error = Error('Execution API has no active spreadsheet');
+    activeReads.push(error.stack);
+    throw error;
+  };
+  const spreadsheet = { getSheetByName: name => h.ss.getSheetByName(name),
+    getSpreadsheetTimeZone: () => h.ss.getSpreadsheetTimeZone(), getId: () => 'test-spreadsheet' };
+  h.context.SpreadsheetApp.openById = id => { assert.equal(id, 'test-spreadsheet'); return spreadsheet; };
+  let enabled = '0';
+  h.context.PropertiesService = { getScriptProperties: () => ({ getProperty: key =>
+    key === 'ENABLE_OFFLINE_FLIGHT_SYNC' ? enabled : key === 'OFFLINE_SYNC_DEV_SPREADSHEET_ID' ? 'test-spreadsheet' : null }) };
+  h.context.Utilities.newBlob = text => ({ getBytes: () => Buffer.from(text, 'utf8') });
+  for (const file of ['Backend_OfflineSync.js', 'Backend_OfflineSyncAPI.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), h.context);
+  }
+  const transfer = h.context.pwaOfflineSyncAPI('exportOfflineMissionPackage', [7]);
+  assert.equal(typeof transfer.json, 'string');
+  assert.equal(transfer.package, undefined);
+  const actual = JSON.parse(transfer.json);
+  for (const entry of actual.missions) for (const [id, leg] of Object.entries(entry.legs)) {
+    assert.ok(leg.syncRevision, id);
+    const actor = h.context._offlineSyncStaffContext_().actor;
+    assert.equal(leg.syncRevision, h.context._offlineSyncBaseline_(spreadsheet, actor, id).revision);
+  }
+  assert.ok(transfer.json.includes('São Paulo'));
+  assert.ok(transfer.bytes > transfer.json.length);
+  assert.equal(transfer.bytes, Buffer.byteLength(transfer.json));
+  assert.equal(transfer.digest, crypto.createHash('sha256').update(transfer.json).digest('hex'));
+  assert.deepEqual(activeReads, []);
+  assert.equal(actual.syncActorKey, transfer.actorKey);
+  delete actual.syncActorKey;
+  for (const entry of actual.missions) for (const leg of Object.values(entry.legs)) delete leg.syncRevision;
+  delete actual.packageId; delete expected.packageId;
+  assert.deepEqual(actual, expected);
+  assert.deepEqual(h.writes, []);
+  assert.equal(JSON.parse(h.context.pwaOfflineSyncAPI('exportOfflineMissionPackage', [14]).json).window.days, 14);
+  delete tables.REF_Envelopes;
+  const incomplete = JSON.parse(h.context.pwaOfflineSyncAPI('exportOfflineMissionPackage', [7]).json);
+  assert.equal(incomplete.completeness.ready, false);
+  assert.match(JSON.stringify(incomplete.completeness), /REF_Envelopes/);
+  assert.throws(() => h.context.pwaOfflineSyncAPI('exportOfflineMissionPackage', [8]), /7 or 14/);
+  assert.throws(() => h.context.pwaOfflineSyncAPI('exportOfflineMissionPackage', []), /argument count/);
+  enabled = '1';
+  assert.equal(JSON.parse(h.context.pwaOfflineSyncAPI('exportOfflineMissionPackage', [7]).json).window.days, 7);
+  assert.deepEqual(h.writes, []);
+  enabled = '0';
+  h.context.Session.getActiveUser = () => ({ getEmail: () => '' });
+  assert.throws(() => h.context.pwaOfflineSyncAPI('exportOfflineMissionPackage', [7]), /authenticated/i);
+  h.context.Session.getActiveUser = () => ({ getEmail: () => 'unlisted@example.org' });
+  assert.throws(() => h.context.pwaOfflineSyncAPI('exportOfflineMissionPackage', [7]), /active|staff/i);
+  assert.deepEqual(activeReads, []);
+  assert.deepEqual(h.writes, []);
+});
+
+test('text humidity categories use actual factors; numeric interpolation remains supported', () => {
+  const tables = fixture(1);
+  const header = tables.Performance_Multipliers[0];
+  const key = header.indexOf('HUMIDITY'), factor = header.indexOf('HUMIDITY_FACTOR');
+  tables.Performance_Multipliers[1][key] = 'Less than 80%';
+  tables.Performance_Multipliers[1][factor] = 1;
+  tables.Performance_Multipliers[2][key] = 'More than 80%';
+  tables.Performance_Multipliers[2][factor] = 1.1;
+  const h = harness(tables);
+  assert.equal(h.export(7).completeness.ready, true);
+  const rows = tables.Performance_Multipliers.slice(1).map(row => Object.fromEntries(header.map((name, i) => [name, row[i]])));
+  for (const [humidity, expected] of [[60, 1], [79.9, 1], [80, 1.1], [90, 1.1]]) {
+    assert.equal(h.context._nearestMultiplier(rows, ['HUMIDITY'], humidity, ['HUMIDITY_FACTOR'], 1), expected);
+  }
+  assert.equal(h.context._nearestMultiplier([{ HUMIDITY: 0, HUMIDITY_FACTOR: 1 },
+    { HUMIDITY: 100, HUMIDITY_FACTOR: 2 }], ['HUMIDITY'], 50, ['HUMIDITY_FACTOR'], 1), 1.5);
+  assert.throws(() => h.context._nearestMultiplier(rows.slice(0, 1), ['HUMIDITY'], 90, ['HUMIDITY_FACTOR'], 1), /Missing humidity factor/);
+  tables.Performance_Multipliers[2][factor] = '';
+  assert.match(JSON.stringify(harness(tables).export(7).completeness), /HUMIDITY -> HUMIDITY_FACTOR/);
+  assert.deepEqual(h.writes, []);
+});
+
+test('mission-wide approval permits future unactivated legs; departure, landing and duplicate logs are distinguished', () => {
+  function withLog(fields, status = 'APPROVED') {
+    const tables = fixture(1);
+    for (const row of tables.DB_Dispatch.slice(1)) row[11] = status;
+    const log = { FLIGHT_ID: 'ADS26-001-01', ACFT: 'PT-ONE', ACTUAL_LOAD_JSON: '{}', ...fields };
+    tables.LOG_Flights.push(tables.LOG_Flights[0].map(name => log[name.toUpperCase()] ?? ''));
+    return tables;
+  }
+  for (const [fields, dispatchStatus, expected] of [
+    [{ BRAKES_RELEASE: '2026-11-06T09:00:00Z' }, 'APPROVED', 'APPROVED'],
+    [{ AIRBORNE: '2026-11-06T09:05:00Z' }, 'APPROVED', 'IN-FLIGHT'],
+    [{ LANDED: '2026-11-06T10:00:00Z' }, 'IN-FLIGHT', 'IN-FLIGHT'],
+    [{}, 'IN-FLIGHT', 'IN-FLIGHT']
+  ]) {
+    const tables = withLog(fields, dispatchStatus);
+    const before = JSON.stringify(tables);
+    const h = harness(tables), pack = h.export(7);
+    assert.equal(pack.completeness.ready, true, JSON.stringify(pack.completeness));
+    assert.equal(pack.missions[0].summary.status, expected);
+    assert.equal(pack.missions[0].legs['ADS26-001-02'].flightLog, null);
+    assert.equal(pack.missions[0].legs['ADS26-001-02'].authorizedFor, 'pilot@example.org');
+    assert.equal(JSON.stringify(tables), before);
+    assert.deepEqual(h.writes, []);
+  }
+  const tables = withLog({});
+  tables.LOG_Flights.push([...tables.LOG_Flights[1]]);
+  assert.match(JSON.stringify(harness(tables).export(7).completeness), /Duplicate flight-log baselines/);
+});
+
+test('Asfalto follows the available paved surface option without inventing dry or wet factors', () => {
+  for (const option of ['Asphalt', 'Paved']) {
+    const tables = fixture(1);
+    tables.DB_Airports.slice(1).forEach(row => { row[7] = 'Asfalto'; });
+    const column = tables.Performance_Multipliers[0].indexOf('SURFACE');
+    tables.Performance_Multipliers.slice(1).forEach(row => { row[column] = option; });
+    const h = harness(tables), pack = h.export(7);
+    assert.equal(pack.completeness.ready, true, JSON.stringify(pack.completeness));
+    assert.equal(pack.references.performanceSetups['SBGR|C172'].surfaceTranslator.ASFALTO, option);
+    const dry = tables.Performance_Multipliers[0].indexOf('TAKEOFF_DRY');
+    tables.Performance_Multipliers.slice(1).forEach(row => { row[dry] = ''; });
+    assert.match(JSON.stringify(harness(tables).export(7).completeness), /TAKEOFF_DRY/);
+    assert.deepEqual(h.writes, []);
+  }
+});
 
 test('real readers export all missions and legs beyond the dashboard limit, with shared references', () => {
   const tables = fixture(18);
@@ -184,15 +320,15 @@ test('a remaining leg inside the window includes the entire mission and preserve
   const pack = h.export(7);
   assert.equal(pack.missions.length, 1);
   assert.equal(Object.keys(pack.missions[0].legs).length, 2);
-  assert.equal(pack.missions[0].summary.status, '1 OF 2 LEGS');
-  assert.equal(pack.missions[0].detail.status, 'FLOWN');
+  assert.equal(pack.missions[0].summary.status, 'IN-FLIGHT');
+  assert.equal(pack.missions[0].detail.status, 'IN-FLIGHT');
   assert.equal(pack.missions[0].legs['ADS26-001-02'].dispatchStatus, 'APPROVED');
   assert.equal(pack.completeness.ready, false); // Completed leg is missing its log baseline.
   assert.match(pack.completeness.missionResults[0].missing.join(';'), /flight-log baseline/);
   assert.deepEqual(h.writes, []);
 });
 
-test('approval, all-leg assignment and active authenticated identity are required', () => {
+test('approval and active identity are required; exported legs explicitly identify pilot authorization', () => {
   const tables = fixture(5);
   for (const row of tables.DB_Dispatch.slice(1)) {
     if (row[1].endsWith('002')) row[11] = 'PENDING';
@@ -200,7 +336,10 @@ test('approval, all-leg assignment and active authenticated identity are require
     if (row[1].endsWith('004') && row[0].endsWith('02')) row[11] = 'CANCELLED';
     if (row[1].endsWith('005')) row[11] = 'FLOWN';
   }
-  assert.equal(harness(tables).export(7).missions.length, 1);
+  const pack = harness(tables).export(7);
+  assert.equal(pack.missions.length, 2);
+  assert.equal(pack.missions.find(entry => entry.id === 'ADS26-001').legs['ADS26-001-01'].authorizedFor, 'pilot@example.org');
+  assert.equal(pack.missions.find(entry => entry.id === 'ADS26-003').legs['ADS26-003-01'].authorizedFor, '');
   assert.throws(() => harness(tables, '').export(7), /authenticated/);
   assert.throws(() => harness(tables, 'unknown@example.org').export(7), /active staff/);
   tables.DB_Pilots[1][3] = 'N';
@@ -350,7 +489,7 @@ test('empty authorized collection is not reported ready', () => {
   const h = harness(fixture(0));
   const pack = h.export(7);
   assert.equal(pack.completeness.ready, false);
-  assert.match(pack.completeness.errors.join(';'), /No eligible missions/);
+  assert.match(pack.completeness.errors.join(';'), /No eligible unfinished missions/);
   assert.deepEqual(h.writes, []);
 });
 
@@ -382,6 +521,7 @@ test('source changes during export invalidate every mission', () => {
   const pack = h.export(7);
   assert.equal(pack.completeness.ready, false);
   assert.match(pack.completeness.errors.join(';'), /Source changed during export: DB_Aircraft/);
+  assert.equal(pack.dispatchInventoryAuthoritative, false);
   assert.ok(pack.completeness.missionResults.every(result => !result.ready));
   assert.deepEqual(h.writes, []);
 });
@@ -390,7 +530,7 @@ test('invalid coordinates, pilot source weight and empty multiplier values canno
   for (const damage of [
     tables => { tables.DB_Airports[1][2] = 'not coordinates'; },
     tables => { tables.DB_Pilots[1][5] = ''; },
-    tables => { tables.Performance_Multipliers[1][2] = ''; },
+    tables => { tables.Performance_Multipliers.slice(1).forEach(row => { row[2] = ''; }); },
     tables => { tables.Performance_Multipliers[0][7] = 'MISSING_HUMIDITY_FACTOR'; },
     tables => { for (const row of tables.Performance_Multipliers.slice(1)) row[19] = ''; }
   ]) {
@@ -457,4 +597,161 @@ test('changed backend files and Tools script parse; production dashboard retains
   const tools = fs.readFileSync(path.join(root, 'View_Tools.html'), 'utf8');
   for (const block of tools.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) new vm.Script(block[1], { filename: 'View_Tools.html' });
   assert.match(fs.readFileSync(path.join(root, 'Backend_Dispatch.js'), 'utf8'), /\.reverse\(\)\.slice\(0, 15\)/);
+});
+
+test('mission IDs allocate per year across Dispatch and LOG_FLIGHTS, reuse cancelled numbers and roll over', () => {
+  const tables = fixture(2); // ADS26-001 and ADS26-002 scheduled
+  const legacy = [...tables.DB_Dispatch[1]];
+  legacy[0] = 'ADS25-090-01';
+  legacy[1] = 'ADS25-090';
+  tables.DB_Dispatch.push(legacy); // previous-year sequence must not leak into this year
+  const h = harness(tables);
+  assert.equal(h.context.getNextMissionId(), 'ADS26-003');
+  // A flown leg that only exists in LOG_FLIGHTS still reserves its mission number.
+  const logRow = new Array(tables.LOG_Flights[0].length).fill('');
+  logRow[0] = 'ADS26-007-2';
+  tables.LOG_Flights.push(logRow);
+  assert.equal(h.context.getNextMissionId(), 'ADS26-008');
+  tables.LOG_Flights.pop();
+  // Cancelling the highest mission from both sheets frees its number for reuse.
+  tables.DB_Dispatch = [tables.DB_Dispatch[0]].concat(
+    tables.DB_Dispatch.slice(1).filter(row => row[1] !== 'ADS26-002'));
+  assert.equal(h.context.getNextMissionId(), 'ADS26-002');
+  // Year rollover restarts the sequence.
+  const h27 = harness(tables);
+  h27.context.Date = class extends Date {
+    constructor(...args) { super(...(args.length ? args : ['2027-02-01T12:00:00Z'])); }
+  };
+  assert.equal(h27.context.getNextMissionId(), 'ADS27-001');
+  assert.deepEqual(h.writes, []);
+});
+
+test('a colliding new mission ID is reallocated with its leg IDs; free IDs and edits are untouched', () => {
+  const tables = fixture(2);
+  const h = harness(tables);
+  const legs = [{ flightLegId: 'ADS26-003-01' }, { flightLegId: 'ADS26-003-02' }];
+  // Free ID: unchanged.
+  assert.equal(h.context._reallocateNewMissionId_(h.ss, 'ADS26-003', legs), 'ADS26-003');
+  assert.deepEqual(legs.map(leg => leg.flightLegId), ['ADS26-003-01', 'ADS26-003-02']);
+  // A concurrent save claimed ADS26-003 first: move to the next free number.
+  const taken = [...tables.DB_Dispatch[1]];
+  taken[0] = 'ADS26-003-01';
+  taken[1] = 'ADS26-003';
+  tables.DB_Dispatch.push(taken);
+  assert.equal(h.context._reallocateNewMissionId_(h.ss, 'ADS26-003', legs), 'ADS26-004');
+  assert.deepEqual(legs.map(leg => leg.flightLegId), ['ADS26-004-01', 'ADS26-004-02']);
+  // Existing mission IDs saved without the new-mission flag (edits) are never remapped.
+  assert.match(fs.readFileSync(path.join(root, 'Backend_Dispatch.js'), 'utf8'),
+    /data\.isNew === true\) missionId = _reallocateNewMissionId_/);
+  assert.deepEqual(h.writes, []);
+});
+
+test('cancelling an unflown mission deletes only its preliminary flight-log rows', () => {
+  const h = harness();
+  // Positional LOG_FLIGHTS columns from AppUtils LOG_FLIGHT_COL.
+  const COL = { FLIGHT_ID: 0, END_TACH: 8, BRAKES_RELEASE: 17, NUM_LDGS: 20, AIRBORNE: 21 };
+  const row = (id, flown = {}) => {
+    const values = new Array(26).fill('');
+    values[COL.FLIGHT_ID] = id;
+    for (const [column, value] of Object.entries(flown)) values[COL[column]] = value;
+    return values;
+  };
+  const rows = [fixture().LOG_Flights[0].concat('NUMBER_TOUCH_AND_GOS'),
+    row('ADS26-001-01'),
+    row('ADS26-001-02', { BRAKES_RELEASE: '2026-11-06T10:00' }),
+    row('ADS26-001-03', { AIRBORNE: '2026-11-06T10:10' }),
+    row('ADS26-001-04', { END_TACH: 101.3 }),
+    row('ADS26-001-05', { NUM_LDGS: 1 }),
+    row('ADS26-002-01')];
+  const sheet = {
+    getDataRange: () => ({ getValues: () => rows.map(r => r.slice()) }),
+    deleteRow: n => rows.splice(n - 1, 1)
+  };
+  const ss = { getSheetByName: name => name === 'LOG_Flights' ? sheet : null };
+  assert.equal(h.context._cancelMissionPreliminaryLogs_(ss, 'ADS26-001'), 1);
+  // Any evidence of actual flight preserves the record; other missions are untouched.
+  assert.deepEqual(rows.slice(1).map(r => r[COL.FLIGHT_ID]),
+    ['ADS26-001-02', 'ADS26-001-03', 'ADS26-001-04', 'ADS26-001-05', 'ADS26-002-01']);
+  assert.equal(h.context._cancelMissionPreliminaryLogs_(ss, 'ADS26-002'), 1);
+  assert.equal(h.context._cancelMissionPreliminaryLogs_({ getSheetByName: () => null }, 'ADS26-001'), 0);
+});
+
+test('the package lists the authoritative Dispatch inventory beyond the window and eligibility filters', () => {
+  const tables = fixture(2);
+  const far = [...tables.DB_Dispatch[1]];
+  far[0] = 'ADS26-030-01';
+  far[1] = 'ADS26-030';
+  far[2] = '2026-12-25'; // outside the 7-day window
+  tables.DB_Dispatch.push(far);
+  const flown = [...tables.DB_Dispatch[1]];
+  flown[0] = 'ADS26-010-01';
+  flown[1] = 'ADS26-010';
+  flown[11] = 'FLOWN';
+  tables.DB_Dispatch.push(flown);
+  const h = harness(tables);
+  const pack = h.export(7);
+  assert.deepEqual(JSON.parse(JSON.stringify(pack.dispatchMissionIds)),
+    ['ADS26-001', 'ADS26-002', 'ADS26-010', 'ADS26-030']);
+  const exported = pack.missions.map(entry => entry.summary.id);
+  assert.ok(!exported.includes('ADS26-030'), 'window-excluded mission stays out of missions[]');
+  assert.ok(!exported.includes('ADS26-010'), 'flown mission stays out of missions[]');
+  assert.deepEqual(h.writes, []);
+});
+
+test('mission creation UUID is generated by save, immutable across edits, and changes on immediate ID reuse', () => {
+  const h = harness(fixture(1));
+  let rows = [fixture(1).DB_Dispatch[0]];
+  const sheet = { getDataRange: () => ({ getValues: () => structuredClone(rows) }),
+    appendRow: row => rows.push(row) };
+  h.context.SpreadsheetApp.getActiveSpreadsheet = () => ({ getSheetByName: () => null });
+  Object.assign(h.context, {
+    LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) },
+    getRequiredSheet_: () => sheet, rewriteSheetData_: (_, values) => { rows = values; },
+    validateMissionPayload_() {}, _buildMissionMxReview_: () => ({}),
+    _supervisorAircraftTypeFromRegistration_: () => 'C172',
+    isPilotAuthorizedForAircraftRole_: () => true, _enforceMissionCvaSchedulingPolicy_: () => ({}),
+    checkFatigue: () => [], invalidateScheduledMissionsCache_() {}, _mxSyncFlightMissionCalendar_: () => ({}),
+    _reallocateNewMissionId_: (_, id) => id
+  });
+  const payload = { isNew: true, date: '2026-11-06', acft: 'PT-ONE', pilot: 'Test Pilot',
+    legs: [{ flightLegId: 'ADS26-001-01', from: 'SBGR', to: 'SBRJ', time: 1 }] };
+  h.context.saveMission(structuredClone(payload));
+  const original = JSON.parse(rows[1][9]).missionCreationId;
+  assert.match(original, /^[0-9a-f-]{36}$/);
+  h.context.saveMission({ ...structuredClone(payload), isNew: false, notes: 'An ordinary edit',
+    missionCreationId: 'untrusted-client-replacement' });
+  assert.equal(JSON.parse(rows[1][9]).missionCreationId, original);
+  const trained = h.context._supervisorApplyTrainingToDispatchRaw_(rows[1][9], { code: 'TRAINING' });
+  assert.equal(JSON.parse(trained).missionCreationId, original);
+  rows[1][11] = 'IN-FLIGHT';
+  assert.equal(h.context._missionCreationIdFromRows_(rows.slice(1)), original);
+  rows = [rows[0]]; // cancellation, followed by immediate creation under the same mission number
+  h.context.saveMission(structuredClone(payload));
+  assert.notEqual(JSON.parse(rows[1][9]).missionCreationId, original);
+  rows[1][9] = '{}'; // legacy mission edit must not acquire a misleading replacement UUID
+  h.context.saveMission({ ...structuredClone(payload), isNew: false });
+  assert.equal(JSON.parse(rows[1][9]).missionCreationId, '');
+});
+
+test('creation identities export beyond the window, survive source edits and fail closed on inconsistent legs', () => {
+  const tables = fixture(2), id = crypto.randomUUID();
+  tables.DB_Dispatch.slice(1).filter(row => row[1] === 'ADS26-001').forEach(row => {
+    row[9] = JSON.stringify({ ...JSON.parse(row[9]), missionCreationId: id });
+  });
+  const h = harness(tables);
+  const original = h.export(7);
+  assert.equal(original.dispatchMissionIdentities['ADS26-001'], id);
+  assert.equal(original.missions[0].missionCreationId, id);
+  assert.equal(original.missions[0].legs['ADS26-001-01'].missionCreationId, id);
+  tables.DB_Dispatch[1][10] = 'Ordinary dispatch edit';
+  const edited = h.export(7);
+  assert.notEqual(edited.missions[0].sourceRevision, original.missions[0].sourceRevision);
+  assert.equal(edited.missions[0].missionCreationId, id);
+  tables.DB_Dispatch.slice(1).filter(row => row[1] === 'ADS26-001').forEach(row => { row[2] = '2026-12-25'; });
+  assert.equal(h.export(7).dispatchMissionIdentities['ADS26-001'], id);
+  tables.DB_Dispatch[1][9] = JSON.stringify({ missionCreationId: crypto.randomUUID() });
+  const inconsistent = h.export(7);
+  assert.equal(inconsistent.completeness.ready, false);
+  assert.match(inconsistent.completeness.errors.join(' '), /Inconsistent mission creation identity/);
+  assert.deepEqual(h.writes, []);
 });

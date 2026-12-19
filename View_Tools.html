@@ -1589,8 +1589,8 @@
     <div id="tools-dbadd-preview-map"></div>
     <div id="tools-dbadd-preview-coords"></div>
     <div class="tools-btn-row">
-      <button class="btn-ts" onclick="toolsClearDbAddForm()">CLEAR</button>
-      <button class="btn-tp" onclick="toolsSaveDbAdd()">SAVE RECORD</button>
+      <button id="tools-dbadd-clear" class="btn-ts" onclick="toolsClearDbAddForm()">CLEAR</button>
+      <button id="tools-dbadd-save" class="btn-tp" onclick="toolsSaveDbAdd()">SAVE RECORD</button>
     </div>
   </div>
 
@@ -6894,7 +6894,9 @@
     var titleEl = document.getElementById('tools-dbadd-title');
     var subEl = document.getElementById('tools-dbadd-sub');
     var fieldsEl = document.getElementById('tools-dbadd-fields');
-    if (titleEl) titleEl.textContent = 'Add ' + toolsKindLabel_(_toolsDbAddKind);
+    if (titleEl) titleEl.textContent = _toolsDbAddKind === 'airports' ? 'Cadastrar aeródromo' : 'Add ' + toolsKindLabel_(_toolsDbAddKind);
+    document.getElementById('tools-dbadd-clear').textContent = _toolsDbAddKind === 'airports' ? 'LIMPAR' : 'CLEAR';
+    document.getElementById('tools-dbadd-save').textContent = _toolsDbAddKind === 'airports' ? 'SALVAR' : 'SAVE RECORD';
     if (subEl) subEl.textContent = 'Loading ' + toolsKindLabel_(_toolsDbAddKind) + ' fields from sheet headers...';
     if (fieldsEl) fieldsEl.innerHTML = '<div style="color:#90a4ae;font-size:0.85rem;">Loading...</div>';
 
@@ -7917,6 +7919,10 @@
     var mapEl = document.getElementById('tools-dbadd-preview-map');
     var coordsEl = document.getElementById('tools-dbadd-preview-coords');
     if (!fieldsEl) return;
+    if (_toolsDbAddKind === 'airports') {
+      toolsRenderAirportRegistration_();
+      return;
+    }
     var visibleHeaders = toolsDbVisibleHeaders_();
     if (!visibleHeaders.length) {
       fieldsEl.innerHTML = '<div style="color:#90a4ae;font-size:0.85rem;">No headers found.</div>';
@@ -8112,7 +8118,144 @@
     });
   }
 
+  function toolsAirportCoordinates_(input) {
+    var text = String(input || '').trim().toUpperCase();
+    if (text.indexOf('°') >= 0) text = text.replace(/(\d),(\d)/g, '$1.$2');
+    var url = text.match(/@([+-]?\d+(?:\.\d+)?),([+-]?\d+(?:\.\d+)?)/)
+      || text.match(/[?&](?:Q|QUERY)=([+-]?\d+(?:\.\d+)?)(?:,|%2C)([+-]?\d+(?:\.\d+)?)/)
+      || text.match(/!3D([+-]?\d+(?:\.\d+)?)!4D([+-]?\d+(?:\.\d+)?)/);
+    if (url) text = url[1] + ',' + url[2];
+    if (text.charAt(0) === '(' && text.charAt(text.length - 1) === ')') text = text.slice(1, -1).trim();
+    var part = '(\\d+(?:\\.\\d+)?(?:\\s*°\\s*(?:\\d+(?:\\.\\d+)?\\s*[\'′]?(?:\\s*\\d+(?:\\.\\d+)?\\s*["″]?)?)?)?)';
+    var suffix = new RegExp('^\\s*' + part + '\\s*([NS])\\s*[,;\\s]+\\s*' + part + '\\s*([EWO])\\s*$');
+    var prefix = new RegExp('^\\s*([NS])\\s*' + part + '\\s*[,;\\s]+\\s*([EWO])\\s*' + part + '\\s*$');
+    var match = text.match(suffix), lat, lon;
+    function degrees(value) {
+      var numbers = value.match(/\d+(?:\.\d+)?/g) || [];
+      if (!numbers.length || numbers.length > 3) throw new Error('Coordenadas inválidas.');
+      var n = numbers.map(Number);
+      if ((n.length > 1 && (n[1] >= 60 || n[0] % 1)) ||
+          (n.length > 2 && (n[2] >= 60 || n[1] % 1))) throw new Error('Minutos ou segundos inválidos.');
+      return n[0] + (n[1] || 0) / 60 + (n[2] || 0) / 3600;
+    }
+    if (match) {
+      lat = degrees(match[1]) * (match[2] === 'S' ? -1 : 1);
+      lon = degrees(match[3]) * (match[4] === 'E' ? 1 : -1);
+    } else if ((match = text.match(prefix))) {
+      lat = degrees(match[2]) * (match[1] === 'S' ? -1 : 1);
+      lon = degrees(match[4]) * (match[3] === 'E' ? 1 : -1);
+    } else {
+      match = text.match(/^\s*([+-]?\d+(?:\.\d+)?)°?\s*(?:,|;|\s)\s*([+-]?\d+(?:\.\d+)?)°?\s*$/);
+      if (!match) throw new Error('Use latitude, longitude em graus decimais ou com hemisférios N/S e E/W/O.');
+      lat = Number(match[1]); lon = Number(match[2]);
+    }
+    if (!isFinite(lat) || !isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+      throw new Error('Latitude ou longitude fora do intervalo permitido.');
+    }
+    return { latitude: lat, longitude: lon };
+  }
+
+  function toolsAirportCoordinatePreview_() {
+    var display = document.getElementById('tools-airport-coordinates-preview');
+    try {
+      var point = toolsAirportCoordinates_(document.getElementById('tools-airport-coordinates').value);
+      display.textContent = 'Interpretado: ' + point.latitude.toFixed(6) + ', ' + point.longitude.toFixed(6);
+      display.style.color = '#2e7d32';
+    } catch (error) {
+      display.textContent = error.message;
+      display.style.color = '#b71c1c';
+    }
+  }
+
+  function toolsAirportAddRunway_() {
+    var holder = document.getElementById('tools-airport-runways');
+    var group = document.createElement('div');
+    group.className = 'tools-airport-runway';
+    group.style.cssText = 'border:1px solid #cfd8dc;padding:12px;margin:10px 0;border-radius:4px';
+    group.innerHTML = '<div class="tools-field"><label>Cabeceiras (RWY)</label><input data-airport="designations" placeholder="09, 27"></div>'
+      + '<div class="tools-field tools-airport-surface"><label>Tipo de superfície</label><select class="browser-default" data-airport="surface">'
+      + '<option value="">Selecione a superfície</option>'
+      + '<option value="Asphalt">Asfalto, concreto, pavimento regular</option>'
+      + '<option value="Firm Turf">Chão batido firme, terra compactada, cascalho regular, piçarra compactada, solo firme com vegetação esparsa</option>'
+      + '<option value="Short Grass">Grama curta, bem aparada</option>'
+      + '<option value="Grass to 6&quot;">Grama média, até 15 cm</option>'
+      + '<option value="Long Grass">Grama alta, acima de 15 cm</option>'
+      + '<option value="Rough">Terreno irregular, cascalho irregular, pedras, buracos, sulcos</option>'
+      + '<option value="Mud">Lama, barro mole, solo lamacento</option>'
+      + '<option value="Sand">Areia, solo arenoso solto</option></select></div>'
+      + '<div class="tools-row"><div class="tools-field"><label>Comprimento (m) — fonte oficial, quando disponível</label><input data-airport="length" type="number" min="0.01" step="any"></div>'
+      + '<div class="tools-field"><label>Largura (m) — fonte oficial, quando disponível</label><input data-airport="width" type="number" min="0.01" step="any"></div></div>'
+      + '<button type="button" class="btn-ts" onclick="toolsAirportRemoveRunway_(this)">REMOVER PISTA</button>';
+    holder.appendChild(group);
+    toolsAirportInfrastructureChanged_();
+  }
+
+  function toolsAirportRemoveRunway_(button) {
+    var holder = document.getElementById('tools-airport-runways');
+    if (holder.children.length <= 1) { toolsToast_('É necessária pelo menos uma pista.', 'orange'); return; }
+    holder.removeChild(button.parentNode);
+  }
+
+  function toolsAirportInfrastructureChanged_() {
+    var isWater = document.getElementById('tools-airport-infrastructure').value === 'WATER';
+    document.querySelectorAll('#tools-airport-runways .tools-airport-surface').forEach(function(el) {
+      el.style.display = isWater ? 'none' : '';
+    });
+  }
+
+  function toolsRenderAirportRegistration_() {
+    var fields = document.getElementById('tools-dbadd-fields');
+    document.getElementById('tools-dbadd-sub').textContent = 'Cadastro de informação oficial. A avaliação e aprovação operacional são feitas separadamente.';
+    ['tools-dbadd-airport-geo-row', 'tools-dbadd-preview-map', 'tools-dbadd-preview-coords'].forEach(function(id) {
+      document.getElementById(id).style.display = 'none';
+    });
+    fields.innerHTML = '<div class="tools-field"><label>Código do aeródromo</label><input id="tools-airport-code"></div>'
+      + '<div class="tools-field"><label>Nome do aeródromo / localidade</label><input id="tools-airport-name"></div>'
+      + '<div class="tools-field"><label>Coordenadas geográficas</label><input id="tools-airport-coordinates" placeholder="-3.123456, -60.123456" oninput="toolsAirportCoordinatePreview_()"><div id="tools-airport-coordinates-preview" aria-live="polite"></div></div>'
+      + '<div class="tools-field"><label>Tipo de infraestrutura</label><select id="tools-airport-infrastructure" class="browser-default" onchange="toolsAirportInfrastructureChanged_()"><option value="">Selecione</option><option value="LAND">Land</option><option value="WATER">Water</option></select></div>'
+      + '<div class="tools-field"><label>Elevação (ft) — fonte oficial, quando disponível</label><input id="tools-airport-elevation" type="number" step="any"></div>'
+      + '<div id="tools-airport-runways"></div><button type="button" class="btn-ts" onclick="toolsAirportAddRunway_()">Adicionar outra pista</button>';
+    toolsAirportAddRunway_();
+  }
+
+  function toolsSaveAirportRegistration_() {
+    var point;
+    try { point = toolsAirportCoordinates_(document.getElementById('tools-airport-coordinates').value); }
+    catch (error) { toolsToast_(error.message, 'red'); return; }
+    var payload = {
+      code: document.getElementById('tools-airport-code').value,
+      name: document.getElementById('tools-airport-name').value,
+      latitude: point.latitude, longitude: point.longitude,
+      elevation: document.getElementById('tools-airport-elevation').value,
+      infrastructure: document.getElementById('tools-airport-infrastructure').value,
+      runways: Array.from(document.querySelectorAll('#tools-airport-runways .tools-airport-runway')).map(function(group) {
+        var result = {};
+        group.querySelectorAll('[data-airport]').forEach(function(el) { result[el.getAttribute('data-airport')] = el.value; });
+        return result;
+      })
+    };
+    var btn = document.getElementById('tools-dbadd-save');
+    btn.disabled = true;
+    google.script.run.withSuccessHandler(function(res) {
+      btn.disabled = false;
+      if (!res || !res.success) { toolsToast_((res && res.error) || 'Falha ao cadastrar aeródromo.', 'red'); return; }
+      toolsToast_('Aeródromo cadastrado: ' + res.rowsCreated + ' cabeceira(s).', 'green');
+      if (res.warnings && res.warnings.length) toolsToast_('Cadastro salvo; pasta de fotos: ' + res.warnings.join('; '), 'orange');
+      toolsRenderAirportRegistration_();
+      google.script.run.withSuccessHandler(function(dd) {
+        if (dd && !dd.error) window.appData = Object.assign(window.appData || {}, dd);
+        else toolsToast_('Cadastro salvo, mas não foi possível atualizar a lista de aeródromos.', 'orange');
+      }).withFailureHandler(function(err) {
+        toolsToast_('Cadastro salvo; falha ao atualizar a lista: ' + (err.message || String(err)), 'orange');
+      }).getDropdownData();
+    }).withFailureHandler(function(err) {
+      btn.disabled = false;
+      toolsToast_('Falha ao cadastrar aeródromo: ' + (err.message || String(err)), 'red');
+    }).registerDispatchAirport(payload);
+  }
+
   function toolsClearDbAddForm() {
+    if (_toolsDbAddKind === 'airports') { toolsRenderAirportRegistration_(); return; }
     var fieldsEl = document.getElementById('tools-dbadd-fields');
     var mapEl = document.getElementById('tools-dbadd-preview-map');
     var coordsEl = document.getElementById('tools-dbadd-preview-coords');
@@ -8125,6 +8268,7 @@
 
   function toolsSaveDbAdd() {
     if (!_toolsDbAddKind) { toolsToast_('Choose a DB action first.', 'orange'); return; }
+    if (_toolsDbAddKind === 'airports') { toolsSaveAirportRegistration_(); return; }
     var fieldsEl = document.getElementById('tools-dbadd-fields');
     if (!fieldsEl) return;
 

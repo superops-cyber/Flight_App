@@ -1,25 +1,77 @@
 function getNextMissionId() {
-const ss = SpreadsheetApp.getActiveSpreadsheet();
-const sh = ss.getSheetByName(APP_SHEETS.DISPATCH);
-const year = String(new Date().getFullYear()).slice(-2);
-if (!sh) return "ADS" + year + "-001";
-
-const lastRow = sh.getLastRow();
-if (lastRow < 2) return "ADS" + year + "-001";
-
-const ids = sh.getRange(2, 2, lastRow - 1, 1).getValues().flat();
-let maxSeq = 0;
-ids.forEach(id => {
-const match = String(id).match(/^ADS(\d{2})-(\d{3})/);
-if (match) {
- const seq = parseInt(match[2], 10);
- if (seq > maxSeq) maxSeq = seq;
+return _getNextMissionIdFromSpreadsheet_(SpreadsheetApp.getActiveSpreadsheet());
 }
-});
-return `ADS${year}-${(maxSeq + 1).toString().padStart(3, "0")}`;
+
+// Mission IDs currently referenced by scheduling (DB_DISPATCH) or flight history (LOG_FLIGHTS).
+function _missionIdsInUse_(ss) {
+  const ids = new Set();
+  const collect = (sheet, column, toMissionId) => {
+    if (!sheet) return;
+    const lastRow = sheet.getLastRow();
+    if (lastRow < 2) return;
+    sheet.getRange(2, column + 1, lastRow - 1, 1).getValues().forEach(row => {
+      const id = String((toMissionId ? toMissionId(row[0]) : row[0]) || '').trim();
+      if (id) ids.add(id);
+    });
+  };
+  collect(ss.getSheetByName(APP_SHEETS.DISPATCH), DISPATCH_COL.MISSION_ID);
+  collect(ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS), LOG_FLIGHT_COL.FLIGHT_ID, missionIdFromFlightLeg_);
+  return ids;
+}
+
+function _getNextMissionIdFromSpreadsheet_(ss) {
+  // Only current-year IDs advance the sequence; a cancelled mission that left no
+  // Dispatch or LOG_FLIGHTS records frees its number for reuse.
+  const year = String(new Date().getFullYear()).slice(-2);
+  let maxSeq = 0;
+  _missionIdsInUse_(ss).forEach(id => {
+    const match = id.match(/^ADS(\d{2})-(\d{3})/);
+    if (match && match[1] === year) maxSeq = Math.max(maxSeq, parseInt(match[2], 10));
+  });
+  return `ADS${year}-${(maxSeq + 1).toString().padStart(3, "0")}`;
+}
+
+// A concurrently saved new mission may have consumed the client's allocated ID.
+// Reallocate to the next free ID and rebind the leg IDs before anything is written.
+function _reallocateNewMissionId_(ss, missionId, legs) {
+  if (!_missionIdsInUse_(ss).has(missionId)) return missionId;
+  const next = _getNextMissionIdFromSpreadsheet_(ss);
+  (legs || []).forEach(leg => {
+    if (leg && typeof leg.flightLegId === 'string' && leg.flightLegId.indexOf(missionId + '-') === 0) {
+      leg.flightLegId = next + leg.flightLegId.slice(missionId.length);
+    }
+  });
+  return next;
 }
 
 function saveMission(data) {
+ // Serialize saves so two concurrent new missions cannot allocate the same ID
+ // and a concurrent edit cannot interleave with the purge/append rewrite.
+ const lock = LockService.getScriptLock();
+ if (!lock.tryLock(30000)) throw new Error('Another mission is being saved. Please try again.');
+ try {
+   return _saveMissionLocked_(data);
+ } finally {
+   lock.releaseLock();
+ }
+}
+
+function _missionCreationIdFromRows_(rows) {
+ const ids = rows.map(function(row) {
+   const raw = JSON.parse(String(row[DISPATCH_COL.RAW_DATA] || '{}'));
+   return String(raw.missionCreationId || '').trim();
+ });
+ if (new Set(ids).size > 1) throw new Error('Inconsistent mission creation identity in Dispatch.');
+ return ids[0] || '';
+}
+
+function _missionCreationIdForSave_(rows) {
+ // Legacy missions remain unmarked across edits. Only a genuinely new mission
+ // gets a UUID, so a migration cannot masquerade as cancellation and replacement.
+ return rows.length ? _missionCreationIdFromRows_(rows) : Utilities.getUuid();
+}
+
+function _saveMissionLocked_(data) {
  validateMissionPayload_(data);
  const ss = SpreadsheetApp.getActiveSpreadsheet();
  const dispatchSheet = getRequiredSheet_(ss, APP_SHEETS.DISPATCH, "saveMission");
@@ -47,8 +99,10 @@ function saveMission(data) {
 
  // Determine missionId from first leg
  const firstFlightId = legs[0].flightLegId;
- const missionId = missionIdFromFlightLeg_(firstFlightId);
+ let missionId = missionIdFromFlightLeg_(firstFlightId);
  if (!missionId) throw new Error("Invalid flight leg id format: " + firstFlightId);
+ // New missions must not silently overwrite a mission that claimed the same ID first.
+ if (data.isNew === true) missionId = _reallocateNewMissionId_(ss, missionId, legs);
 
  const aircraftType = _supervisorAircraftTypeFromRegistration_(header.acft);
  if (!aircraftType) {
@@ -83,6 +137,8 @@ function saveMission(data) {
 
  // Purge old rows for this mission (if editing)
  const dispatchData = dispatchSheet.getDataRange().getValues();
+ const missionCreationId = _missionCreationIdForSave_(
+   dispatchData.slice(1).filter(r => String(r[DISPATCH_COL.MISSION_ID]) === missionId));
  const keptDispatchRows = [dispatchData[0]].concat(
    dispatchData.slice(1).filter(r => String(r[DISPATCH_COL.MISSION_ID]) !== missionId)
  );
@@ -142,6 +198,7 @@ function saveMission(data) {
    };
 
    const singleLegWrapper = JSON.stringify({
+     missionCreationId: missionCreationId,
      legs: [{
        ...normalizedLeg,
        missionTime: header.time,
@@ -765,6 +822,16 @@ return result;
 }
 
 function cancelMissionFromDatabase(missionId) {
+ const lock = LockService.getScriptLock();
+ if (!lock.tryLock(30000)) throw new Error('Another mission update is in progress. Please try again.');
+ try {
+   return _cancelMissionFromDatabaseLocked_(missionId);
+ } finally {
+   lock.releaseLock();
+ }
+}
+
+function _cancelMissionFromDatabaseLocked_(missionId) {
  const ss = SpreadsheetApp.getActiveSpreadsheet();
   var calendarSync = null;
 
@@ -781,6 +848,12 @@ function cancelMissionFromDatabase(missionId) {
  );
  rewriteSheetData_(dbSheet, keptDispatchRows);
  invalidateScheduledMissionsCache_();
+
+ // 2b. DELETE PRELIMINARY LOG_FLIGHTS ROWS
+ // A scheduled mission that never flew is not a historical flight record; rows for
+ // legs that actually flew are preserved for engine time and operational history.
+ const removedLogs = _cancelMissionPreliminaryLogs_(ss, missionId);
+ if (removedLogs) appLog_('Removed', removedLogs, 'preliminary flight-log rows for cancelled mission', missionId);
 
   try {
     calendarSync = _mxSyncFlightMissionCalendar_(missionId, { action: 'DELETE', deleteOnly: true });
@@ -801,6 +874,28 @@ function cancelMissionFromDatabase(missionId) {
    rewriteSheetData_(transSheet, keptTransRows);
  }
  return "Success: Mission " + missionId + " fully removed.";
+}
+
+// Deletes LOG_FLIGHTS rows for a cancelled mission only when the leg never flew.
+// Any evidence of actual flight (brakes release, airborne, landed, on blocks,
+// end tach, actual roll or landing counts) preserves the record.
+function _cancelMissionPreliminaryLogs_(ss, missionId) {
+  const logSheet = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS);
+  if (!logSheet) return 0;
+  const data = logSheet.getDataRange().getValues();
+  const flownColumns = [LOG_FLIGHT_COL.BRAKES_RELEASE, LOG_FLIGHT_COL.AIRBORNE, LOG_FLIGHT_COL.LANDED,
+    LOG_FLIGHT_COL.ON_BLOCKS, LOG_FLIGHT_COL.END_TACH, LOG_FLIGHT_COL.ACTUAL_TO_ROLL,
+    LOG_FLIGHT_COL.NUM_LDGS, LOG_FLIGHT_COL.NUM_TOUCH_AND_GOS];
+  let removed = 0;
+  for (let i = data.length - 1; i >= 1; i--) {
+    const row = data[i];
+    if (missionIdFromFlightLeg_(row[LOG_FLIGHT_COL.FLIGHT_ID]) !== String(missionId)) continue;
+    const flown = flownColumns.some(col => String(row[col] == null ? '' : row[col]).trim() !== '');
+    if (flown) continue;
+    logSheet.deleteRow(i + 1);
+    removed++;
+  }
+  return removed;
 }
 
 function reverseFuelForMission(missionId) {
@@ -1084,7 +1179,10 @@ function searchToolsPassengers(query) {
 }
 
 function getMissionById(missionId) {
-const ss = SpreadsheetApp.getActiveSpreadsheet();
+return _getMissionByIdFromSpreadsheet_(SpreadsheetApp.getActiveSpreadsheet(), missionId);
+}
+
+function _getMissionByIdFromSpreadsheet_(ss, missionId) {
 const sheet = getRequiredSheet_(ss, APP_SHEETS.DISPATCH, "getMissionById");
 
 const data = sheet.getDataRange().getValues();
@@ -1103,7 +1201,7 @@ if (missionRows.length === 0) {
 if (missionRows.length === 0) return null;
 
 const mainRow = missionRows[0];
-const staffRows = _toolsLoadStaffRows_();
+const staffRows = _toolsLoadStaffRowsFromSpreadsheet_(ss);
 const resolveCrewName_ = function(raw) {
   const text = String(raw || '').trim();
   if (!text) return '';
@@ -1113,7 +1211,7 @@ const resolveCrewName_ = function(raw) {
 const resolvedPilot = resolveCrewName_(mainRow[DISPATCH_COL.PILOT]);
 const resolvedCopilot = resolveCrewName_(mainRow[DISPATCH_COL.COPILOT] || '');
 const aircraftReg = String(mainRow[DISPATCH_COL.AIRCRAFT] || '').trim().toUpperCase();
-const resolvedAircraftType = aircraftReg ? String(_supervisorAircraftTypeFromRegistration_(aircraftReg) || '').trim() : '';
+const resolvedAircraftType = aircraftReg ? String(_supervisorAircraftTypeFromRegistration_(aircraftReg, ss) || '').trim() : '';
 
 const missionFlightDescription = _extractMissionDescriptionFromRaw_(mainRow[DISPATCH_COL.RAW_DATA]);
 const missionCommunicationRequests = _extractMissionCommunicationsFromRaw_(mainRow[DISPATCH_COL.RAW_DATA]);
@@ -1211,7 +1309,7 @@ const missionData = {
       onBlocks: null
     };
   }),
-  actualFuelLogs: getFuelLogsForMission(missionId)
+  actualFuelLogs: _getFuelLogsFromSpreadsheet_(ss, missionId)
 };
 
 if (!missionData.meta.training && missionData.legs && missionData.legs.length) {
@@ -1254,7 +1352,10 @@ return missionData;
 }
 
 function getFuelLogsForMission(missionId) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  return _getFuelLogsFromSpreadsheet_(SpreadsheetApp.getActiveSpreadsheet(), missionId);
+}
+
+function _getFuelLogsFromSpreadsheet_(ss, missionId) {
   const logSheet = ss.getSheetByName(APP_SHEETS.FUEL_LOGS);
   if (!logSheet) return [];
   
@@ -1274,18 +1375,22 @@ function getFuelLogsForMission(missionId) {
 }
 
 function saveMissionToLog(payload) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  return _saveMissionToLog_(payload);
+}
+
+function _saveMissionToLog_(payload, sync) {
+  const ss = sync ? sync.ss : SpreadsheetApp.getActiveSpreadsheet();
   const logSheet = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS);
   if (!logSheet) throw new Error("Sheet 'LOG_Flights' not found.");
 
   const data = logSheet.getDataRange().getValues();
   if (!data || data.length < 2) {
-    return submitBriefingToLog(payload);
+    return submitBriefingToLog(payload, sync);
   }
 
   const flightLegId = String(payload && payload.flightLegId || '').trim();
   if (!flightLegId) {
-    return submitBriefingToLog(payload);
+    return submitBriefingToLog(payload, sync);
   }
 
   let targetRow = -1;
@@ -1297,7 +1402,7 @@ function saveMissionToLog(payload) {
   }
 
   if (targetRow < 0) {
-    return submitBriefingToLog(payload);
+    return submitBriefingToLog(payload, sync);
   }
 
   const existing = data[targetRow - 1].slice();
@@ -1316,7 +1421,17 @@ function saveMissionToLog(payload) {
   setIfProvided(LOG_FLIGHT_COL.FUEL_START, payload.fuelTotal);
   setIfProvided(LOG_FLIGHT_COL.OIL, payload.oil);
   setIfProvided(LOG_FLIGHT_COL.VOLTS, payload.volts);
-  setIfProvided(LOG_FLIGHT_COL.ACTUAL_LOAD_JSON, payload.actualLoadJSON);
+  if (sync) {
+    const load = JSON.parse(payload.actualLoadJSON || '{}');
+    const previous = JSON.parse(existing[LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] || '{}');
+    ['pilot', 'copilot', 'tanks', 'tankKeys', 'activeMain', 'ambosEnabled', 'fuelTotal', 'oil', 'legs', 'savedAt']
+      .forEach(key => { if (Object.hasOwn(load, key)) previous[key] = load[key]; });
+    existing[LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] = JSON.stringify(previous);
+    [LOG_FLIGHT_COL.DATE, LOG_FLIGHT_COL.PILOT, LOG_FLIGHT_COL.ACFT, LOG_FLIGHT_COL.FROM,
+      LOG_FLIGHT_COL.TO, LOG_FLIGHT_COL.DIST].forEach(col => { existing[col] = data[targetRow - 1][col]; });
+  } else {
+    setIfProvided(LOG_FLIGHT_COL.ACTUAL_LOAD_JSON, payload.actualLoadJSON);
+  }
 
   logSheet.getRange(targetRow, 1, 1, existing.length).setValues([existing]);
   return { success: true, updated: true, row: targetRow, flightLegId: flightLegId };

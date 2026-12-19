@@ -856,8 +856,8 @@ function commitPilotLessonEvaluation(payload) {
   return savePilotLessonEvaluation(body);
 }
 
-function submitBriefingToLog(payload) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+function submitBriefingToLog(payload, sync) {
+  const ss = sync ? sync.ss : SpreadsheetApp.getActiveSpreadsheet();
   const logSheet = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS);
   if (!logSheet) throw new Error("Sheet 'LOG_Flights' not found.");
 
@@ -898,8 +898,10 @@ function submitBriefingToLog(payload) {
 
 function initializeWB(flightId) {
   if (!flightId) throw new Error('initializeWB: flightId is required');
+  return _initializeWBFromSpreadsheet_(SpreadsheetApp.getActiveSpreadsheet(), flightId);
+}
 
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+function _initializeWBFromSpreadsheet_(ss, flightId) {
   const dispatchSheet = ss.getSheetByName(APP_SHEETS.DISPATCH);
   const logSheet = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS);
   const pilotsSheet = ss.getSheetByName(APP_SHEETS.PILOTS);
@@ -1387,10 +1389,13 @@ function initializeWB(flightId) {
 }
 
 function getWbEnvelopeByAircraft(aircraftReg) {
+  return _getWbEnvelopeFromSpreadsheet_(SpreadsheetApp.getActiveSpreadsheet(), aircraftReg);
+}
+
+function _getWbEnvelopeFromSpreadsheet_(ss, aircraftReg) {
   const reg = String(aircraftReg || '').trim().toUpperCase();
   if (!reg) throw new Error('getWbEnvelopeByAircraft: aircraftReg is required');
 
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
   const aircraftSheet = ss.getSheetByName(APP_SHEETS.AIRCRAFT);
   const envelopesSheet = ss.getSheetByName(APP_SHEETS.ENVELOPES);
 
@@ -1496,9 +1501,13 @@ function getWbEnvelopeByAircraft(aircraftReg) {
 }
 
 function saveWBToLog(flightId, wbPayload) {
+  return _saveWBToLog_(flightId, wbPayload);
+}
+
+function _saveWBToLog_(flightId, wbPayload, sync) {
   if (!flightId) throw new Error('saveWBToLog: flightId is required');
 
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ss = sync ? sync.ss : SpreadsheetApp.getActiveSpreadsheet();
   const logSheet = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS);
   if (!logSheet) throw new Error("Sheet 'LOG_Flights' not found.");
 
@@ -1532,7 +1541,7 @@ function saveWBToLog(flightId, wbPayload) {
   };
 
   const pilotName = String(wbPayload && wbPayload.pilot || '').trim();
-  if (pilotName) {
+  if (pilotName && !sync) {
     logSheet.getRange(targetRow, LOG_FLIGHT_COL.PILOT + 1).setValue(pilotName);
   }
   logSheet.getRange(targetRow, LOG_FLIGHT_COL.ACTUAL_LOAD_JSON + 1).setValue(JSON.stringify(merged));

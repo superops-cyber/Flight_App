@@ -291,7 +291,10 @@ function reverseFuelForLeg(flightLegId) {
 }
 
 function getFlightLogData(flightLegId) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  return _getFlightLogDataFromSpreadsheet_(SpreadsheetApp.getActiveSpreadsheet(), flightLegId);
+}
+
+function _getFlightLogDataFromSpreadsheet_(ss, flightLegId) {
   const logSheet = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS);
   if (!logSheet) return null;
 
@@ -413,7 +416,10 @@ function routeWaypointsFromRouteString_(routeValue) {
 }
 
 function getFlightRouteData(flightLegId) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  return _getFlightRouteDataFromSpreadsheet_(SpreadsheetApp.getActiveSpreadsheet(), flightLegId);
+}
+
+function _getFlightRouteDataFromSpreadsheet_(ss, flightLegId) {
   const dispatchSheet = getRequiredSheet_(ss, APP_SHEETS.DISPATCH, 'getFlightRouteData');
 
   const data = dispatchSheet.getDataRange().getValues();
@@ -1366,7 +1372,11 @@ function sendEnroutePositionReport(payload) {
 }
 
 function recordArrivalOnBlocks(payload) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  return _recordArrivalOnBlocks_(payload);
+}
+
+function _recordArrivalOnBlocks_(payload, sync) {
+  const ss = sync ? sync.ss : SpreadsheetApp.getActiveSpreadsheet();
   const logSheet = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS);
   if (!logSheet) throw new Error("Sheet 'LOG_Flights' not found.");
 
@@ -1388,7 +1398,7 @@ function recordArrivalOnBlocks(payload) {
   }
   if (rowIdx < 0) throw new Error('recordArrivalOnBlocks: flight not found in LOG_Flights: ' + flightLegId);
 
-  const now = new Date();
+  const now = sync ? sync.at : new Date();
 
   // Column T = 20 (Landing Risk Matrix)
   // Column U = 21 (On Blocks)
@@ -1415,8 +1425,8 @@ function recordArrivalOnBlocks(payload) {
     logSheet.getRange(rowIdx, LOG_FLIGHT_COL.ACTUAL_LOAD_JSON + 1).setValue(JSON.stringify(merged));
   }
 
-  invalidateScheduledMissionsCache_();
-  const syncRes = _syncDispatchMissionStatusForFlightLeg_(flightLegId);
+  if (!sync) invalidateScheduledMissionsCache_();
+  const syncRes = _syncDispatchMissionStatusForFlightLeg_(flightLegId, sync);
 
   return {
     success: true,
@@ -1428,7 +1438,11 @@ function recordArrivalOnBlocks(payload) {
 }
 
 function recordDebriefLog(payload) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  return _recordDebriefLog_(payload);
+}
+
+function _recordDebriefLog_(payload, sync) {
+  const ss = sync ? sync.ss : SpreadsheetApp.getActiveSpreadsheet();
   const logSheet = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS);
   if (!logSheet) throw new Error("Sheet 'LOG_Flights' not found.");
 
@@ -1562,10 +1576,14 @@ function recordDebriefLog(payload) {
         landingLog: landingLog,
         trainingDebrief: trainingDebrief,
         totalTime: totalTime,
-        debriefAt: new Date().toISOString()
+        debriefAt: (sync ? sync.at : new Date()).toISOString()
       }
     };
     logSheet.getRange(rowIdx, colActualLoadJson + 1).setValue(JSON.stringify(merged));
+  }
+
+  if (sync) {
+    return { success: true, flightLegId, missionStatus: _syncDispatchMissionStatusForFlightLeg_(flightLegId, sync) };
   }
 
   const endTachNum = parseFloat(endTach);

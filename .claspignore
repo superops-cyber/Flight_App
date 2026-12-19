@@ -26,6 +26,7 @@ extracted_script.js
 extracted_scripts.js
 temp_script_check.js
 scripts/test-offline-package.js
+scripts/build-offline-sync-probe.js
 iframe-test.html
 DocPackSync.js
 test_mission_data.js

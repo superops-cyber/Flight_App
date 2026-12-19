@@ -469,11 +469,11 @@ function debugFlightFollowSyncHealth(token) {
 }
 
 
-function _syncDispatchMissionStatusForFlightLeg_(flightLegId) {
+function _syncDispatchMissionStatusForFlightLeg_(flightLegId, sync) {
   var legKey = String(flightLegId || '').trim();
   if (!legKey) return { success: false, reason: 'missing-flight-leg-id' };
 
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var ss = sync ? sync.ss : SpreadsheetApp.getActiveSpreadsheet();
   var dispatchSheet = ss.getSheetByName(APP_SHEETS.DISPATCH);
   var logSheet = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS);
   if (!dispatchSheet || !logSheet) return { success: false, reason: 'missing-sheet' };
@@ -532,7 +532,7 @@ function _syncDispatchMissionStatusForFlightLeg_(flightLegId) {
       dispatchSheet.getRange(rowNum, DISPATCH_COL.STATUS + 1).setValue(targetStatus);
       updatedRows++;
     });
-    if (updatedRows > 0) invalidateScheduledMissionsCache_();
+    if (updatedRows > 0 && !sync) invalidateScheduledMissionsCache_();
   }
 
   return {
