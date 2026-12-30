@@ -107,6 +107,74 @@ function _offlineSyncReceiptMatches_(row, op, actor) {
   }
 }
 
+function _offlineSyncRecoverLegacyBriefing_(ss, actor, request) {
+  const fail = error => ({ status: 'conflict', error });
+  const op = request && request.operation;
+  if (PropertiesService.getScriptProperties().getProperty('ENABLE_OFFLINE_FLIGHT_SYNC') !== '1' ||
+      !op || op.id !== 'outbox_e3dffe7a-a525-48bd-9c9c-f84a687cc6b5' ||
+      op.flightLegId !== 'ADS26-003-2' || op.method !== 'saveMissionToLog' ||
+      !Array.isArray(op.args) || op.args.length !== 1) {
+    return fail('This recovery is authorized only for the specified development briefing operation.');
+  }
+  if (op.actorKey !== _offlineSyncDigest_([ss.getId(), actor.email])) return fail('Authenticated actor binding does not match.');
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) return { status: 'retry', error: 'Another update is in progress.' };
+  try {
+    const receipts = _offlineSyncLedger_(ss).rows.filter(row => row[0] === op.id);
+    if (receipts.length !== 1) return fail('Exactly one committed receipt is required.');
+    const receipt = receipts[0];
+    if (receipt[1] !== op.flightLegId || receipt[2] !== actor.email || receipt[6] !== op.method ||
+        !receipt[3] || String(receipt[3]).startsWith('c1:') || !receipt[4] ||
+        !Number.isFinite(new Date(receipt[5]).getTime())) return fail('Unique legacy receipt identity is not verified.');
+    const leg = _offlineSyncLeg_(ss, actor, op.flightLegId);
+    if (leg.index < 0 || !op.missionCreationId || op.missionCreationId !== leg.missionCreationId) {
+      return fail('Existing flight row and matching immutable mission identity are required.');
+    }
+    const payload = op.args[0];
+    if (!payload || payload.flightLegId !== op.flightLegId ||
+        (payload.missionId && payload.missionId !== leg.missionId)) return fail('Briefing identity does not match.');
+    const row = leg.grid[leg.index];
+    const fields = { date: 'DATE', pilot: 'PILOT', acft: 'ACFT', from: 'FROM', to: 'TO',
+      totalDist: 'DIST', startTach: 'START_TACH', fuelTotal: 'FUEL_START', oil: 'OIL', volts: 'VOLTS' };
+    for (const key of Object.keys(fields)) {
+      if (payload[key] === undefined || payload[key] === null || payload[key] === '') {
+        if (['startTach', 'fuelTotal'].includes(key)) return fail('Required briefing field missing: ' + key);
+        continue;
+      }
+      const saved = row[LOG_FLIGHT_COL[fields[key]]];
+      const numeric = ['totalDist', 'startTach', 'fuelTotal', 'oil', 'volts'].includes(key);
+      const value = saved instanceof Date ? Utilities.formatDate(saved, leg.zone, 'yyyy-MM-dd') : saved;
+      const matches = numeric ? saved !== '' && saved != null && Number.isFinite(Number(payload[key])) &&
+        Number(saved) === Number(payload[key]) : String(value) === String(payload[key]);
+      if (!matches) return fail('Persisted briefing differs: ' + key);
+    }
+    if (typeof payload.actualLoadJSON !== 'string' || !payload.actualLoadJSON) return fail('Actual_Load_JSON is required.');
+    const load = JSON.parse(payload.actualLoadJSON);
+    const savedLoad = JSON.parse(row[LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] || '{}');
+    if (!load || Array.isArray(load) || typeof load !== 'object' || !Object.keys(load).length ||
+        !savedLoad || typeof savedLoad !== 'object' || Array.isArray(savedLoad)) return fail('Invalid Actual_Load_JSON.');
+    for (const key of Object.keys(load)) {
+      if (!Object.prototype.hasOwnProperty.call(savedLoad, key) ||
+          _offlineSyncCanonical_(load[key]) !== _offlineSyncCanonical_(savedLoad[key])) {
+        return fail('Persisted Actual_Load_JSON differs: ' + key);
+      }
+    }
+    if (payload.riskMatrix && String(payload.riskMatrix) !== String(row[LOG_FLIGHT_COL.TO_RISK_MATRIX])) {
+      return fail('Persisted briefing risk matrix differs.');
+    }
+    const revision = _offlineSyncRevision_(actor, leg);
+    const evidence = _offlineSyncDigest_([_offlineSyncRequestDigest_(op), receipt, revision]);
+    if (request.authorized !== true) return { status: 'verified', operationId: op.id,
+      flightLegId: op.flightLegId, revision, evidence };
+    if (request.revision !== revision || request.evidence !== evidence) return fail('Recovery evidence changed. Verify again.');
+    return { status: 'persisted', operationId: op.id, flightLegId: op.flightLegId,
+      revision, duplicate: true, recovery: 'verified-development-briefing' };
+  } catch (error) {
+    console.warn('Targeted legacy briefing verification failed:', error.message);
+    return fail('Briefing verification failed: ' + error.message);
+  } finally { lock.releaseLock(); }
+}
+
 function _offlineSyncReconcile_(ss, actor, op) {
   if (!op || !/^[a-zA-Z0-9_-]{16,100}$/.test(op.id || '') || !Array.isArray(op.args) ||
       typeof op.flightLegId !== 'string' || typeof op.method !== 'string' ||

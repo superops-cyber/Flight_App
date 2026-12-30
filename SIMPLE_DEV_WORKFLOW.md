@@ -74,6 +74,23 @@ npm run release:deploy:legacy
 
 #### Receipt recovery update
 
+#### Targeted ADS26-003-2 legacy briefing recovery
+
+The development-only **Recover ADS26-003-2 briefing** action applies only to
+`outbox_e3dffe7a-a525-48bd-9c9c-f84a687cc6b5` / `saveMissionToLog`.
+Authenticate with synchronization enabled, then select this action. The server
+requires a unique legacy receipt for the authenticated actor, matching mission
+creation identity, an existing flight row, matching briefing fields and all
+provided Actual_Load_JSON values. Additional persisted flight sections are
+preserved. After verification, explicitly confirm the recovery; the server
+rechecks its evidence and current revision before acknowledging. No spreadsheet
+write or briefing replay occurs, and the original receipt/digest is unchanged.
+The matching local queue head is removed only after acknowledgement persistence;
+later same-leg operations advance to the verified current revision. They are
+not replayed by this button. Use normal synchronization afterward. Any mismatch
+retains the queue for investigation. This exception does not affect ordinary
+fingerprint validation.
+
 The local update uses canonical, recursively key-sorted request fingerprints
 (`c1:` SHA-256, base64url without padding); array order is significant. Actor
 keys and baseline revisions are unchanged. Existing receipts still verify
