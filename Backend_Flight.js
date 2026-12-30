@@ -216,8 +216,20 @@ function addWaypointToDatabase(data) {
   return { success: true, wp_id: wpId };
 }
 
-function logFuelChange(icao, amount, acft, pilot, flightLegId = "") {
- const ss = SpreadsheetApp.getActiveSpreadsheet();
+function logFuelChange(icao, amount, acft, pilot, flightLegId = "", context) {
+ const ss = context ? context.ss : SpreadsheetApp.getActiveSpreadsheet();
+ if (!context) {
+   const lock = LockService.getScriptLock();
+   if (!lock.tryLock(5000)) throw new Error('Another fuel update is in progress. Try again.');
+   try {
+     const stage = _offlineSyncStage_(ss, null, new Date());
+     logFuelChange(icao, amount, acft, pilot, flightLegId, { ss: stage.ss, at: stage.at });
+     Sheets.Spreadsheets.batchUpdate({ requests: stage.requests }, ss.getId());
+     return true;
+   } finally { lock.releaseLock(); }
+ }
+ amount = Number(amount);
+ if (!String(icao || '').trim() || !Number.isFinite(amount) || amount === 0) throw new Error('Invalid fuel transaction.');
  const logSheet = getRequiredSheet_(ss, APP_SHEETS.FUEL_LOGS, 'logFuelChange');
  const cacheSheet = getRequiredSheet_(ss, APP_SHEETS.FUEL_CACHES, 'logFuelChange');
 
@@ -225,6 +237,8 @@ function logFuelChange(icao, amount, acft, pilot, flightLegId = "") {
  const cacheData = cacheSheet.getDataRange().getValues();
  let airportName = "";
  let fuelType = "";
+ const matches = cacheData.slice(1).filter(row => row[FUEL_CACHE_COL.ICAO] == icao);
+ if (matches.length !== 1) throw new Error('Expected one fuel cache for ' + icao);
  for (let i = 1; i < cacheData.length; i++) {
    if (cacheData[i][FUEL_CACHE_COL.ICAO] == icao) {
      airportName = cacheData[i][FUEL_CACHE_COL.LOCATION_NAME];
@@ -237,7 +251,7 @@ function logFuelChange(icao, amount, acft, pilot, flightLegId = "") {
 
  // Log the change with Flight ID
  logSheet.appendRow([
-   new Date(),   // TIMESTAMP
+   context ? context.at : new Date(),   // TIMESTAMP
    icao,         // ICAO
    airportName,  // AIRPORT_NAME
    acft,         // AIRCRAFT
@@ -1441,14 +1455,67 @@ function recordDebriefLog(payload) {
   return _recordDebriefLog_(payload);
 }
 
+function _debriefTrainingIdentity_(ss, payload, flightRow) {
+  const training = payload.trainingDebrief;
+  const dispatch = ss.getSheetByName(APP_SHEETS.DISPATCH);
+  const matches = dispatch ? dispatch.getDataRange().getValues().slice(1)
+    .filter(row => row[DISPATCH_COL.FLIGHT_ID] === payload.flightLegId) : [];
+  if (matches.length > 1) throw new Error('Duplicate training Dispatch leg.');
+  const raw = matches[0] && matches[0][DISPATCH_COL.RAW_DATA] ? JSON.parse(matches[0][DISPATCH_COL.RAW_DATA]) : {};
+  return { ...training,
+    traineeName: String(training?.traineeName || _resolveTrainingStudentNameFromDispatchRow_(matches[0], ss) ||
+      payload.pilotName || flightRow[LOG_FLIGHT_COL.PILOT] || '').trim(),
+    instructorName: String(training?.instructorName || raw.training?.instructor || '').trim()
+  };
+}
+
+function _debriefUpdateAircraftTach_(ss, flightRow) {
+  const end = Number(flightRow[LOG_FLIGHT_COL.END_TACH]);
+  if (flightRow[LOG_FLIGHT_COL.END_TACH] === '' || !Number.isFinite(end) || end < 0) throw new Error('Invalid end tach.');
+  const reg = String(flightRow[LOG_FLIGHT_COL.ACFT] || '').trim().toUpperCase();
+  const sheet = getRequiredSheet_(ss, APP_SHEETS.AIRCRAFT, 'debrief tach');
+  const rows = sheet.getDataRange().getValues();
+  const headers = rows[0].map(_toolsNormHeader_);
+  const cols = ['REGISTRATION', 'CURRENT_TACH', 'NEXT_DUE_TACH', 'HOURS_TO_INSPECTION'].map(key => headers.indexOf(key));
+  if (cols.some(col => col < 0)) throw new Error('Aircraft tach/inspection columns are required.');
+  const matches = rows.map((row, i) => ({ row, i })).slice(1)
+    .filter(item => String(item.row[cols[0]] || '').trim().toUpperCase() === reg);
+  if (matches.length !== 1) throw new Error('Expected one aircraft for debrief tach.');
+  const { row, i } = matches[0];
+  const current = Number(row[cols[1]]);
+  if (!Number.isFinite(current) || row[cols[1]] === '') throw new Error('Invalid current aircraft tach.');
+  const eventKey = r => {
+    const raw = r[LOG_FLIGHT_COL.LANDED];
+    if (raw instanceof Date && raw.getUTCFullYear() > 1900) return raw.getTime();
+    const zone = ss.getSpreadsheetTimeZone();
+    const day = r[LOG_FLIGHT_COL.DATE] instanceof Date
+      ? Utilities.formatDate(r[LOG_FLIGHT_COL.DATE], zone, 'yyyy-MM-dd') : safeDateStr(r[LOG_FLIGHT_COL.DATE]);
+    const clock = value => value instanceof Date ? Utilities.formatDate(value, zone, 'HH:mm') : String(value || '').trim();
+    const landed = clock(raw), airborne = clock(r[LOG_FLIGHT_COL.AIRBORNE]);
+    if (!day || !/^\d\d:\d\d$/.test(landed)) return null;
+    const end = Date.parse(day + 'T' + landed + ':00Z');
+    return end + (/^\d\d:\d\d$/.test(airborne) && landed < airborne ? 86400000 : 0);
+  };
+  const endAt = eventKey(flightRow);
+  if (!Number.isFinite(endAt)) return { status: 'review_required', detail: 'Original flight date and landing time are required for tach ordering.' };
+  const otherEnds = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS).getDataRange().getValues().slice(1).filter(r =>
+    r[LOG_FLIGHT_COL.FLIGHT_ID] !== flightRow[LOG_FLIGHT_COL.FLIGHT_ID] &&
+    String(r[LOG_FLIGHT_COL.ACFT] || '').trim().toUpperCase() === reg &&
+    r[LOG_FLIGHT_COL.END_TACH] !== '').map(eventKey);
+  if (otherEnds.some(value => value > endAt)) return { status: 'not_applicable', detail: 'A later flight exists; aircraft tach retained.' };
+  if (otherEnds.some(value => !Number.isFinite(value))) return { status: 'review_required', detail: 'Another aircraft flight has no reliable landing timestamp; tach retained.' };
+  if (end < current) return { status: 'review_required', detail: 'Lower tach requires an explicit maintenance correction; current tach retained.' };
+  const due = Number(row[cols[2]]);
+  if (row[cols[2]] === '' || !Number.isFinite(due)) throw new Error('Invalid next inspection tach.');
+  sheet.getRange(i + 1, cols[1] + 1).setValue(end);
+  sheet.getRange(i + 1, cols[3] + 1).setValue(Number((due - end).toFixed(1)));
+  return { status: 'completed' };
+}
+
 function _recordDebriefLog_(payload, sync) {
   const ss = sync ? sync.ss : SpreadsheetApp.getActiveSpreadsheet();
   const logSheet = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS);
   if (!logSheet) throw new Error("Sheet 'LOG_Flights' not found.");
-
-  const normalizeHeader_ = function(v) {
-    return String(v || '').toUpperCase().trim().replace(/\s+/g, '_');
-  };
 
   const flightLegId = String(payload && payload.flightLegId || '').trim();
   if (!flightLegId) throw new Error('recordDebriefLog: flightLegId is required');
@@ -1583,57 +1650,27 @@ function _recordDebriefLog_(payload, sync) {
   }
 
   if (sync) {
+    sync.debrief = { payload, flightRow: logSheet.getDataRange().getValues()[rowIdx - 1] };
     return { success: true, flightLegId, missionStatus: _syncDispatchMissionStatusForFlightLeg_(flightLegId, sync) };
   }
 
-  const endTachNum = parseFloat(endTach);
-  if (isFinite(endTachNum)) {
-    const aircraftReg = String(data[rowIdx - 1][LOG_FLIGHT_COL.ACFT] || '').trim().toUpperCase();
-    const aircraftSheet = ss.getSheetByName(APP_SHEETS.AIRCRAFT);
-    if (aircraftSheet && aircraftReg) {
-      const acftValues = aircraftSheet.getDataRange().getValues();
-      if (acftValues && acftValues.length >= 2) {
-        const acftHeaders = (acftValues[0] || []).map(normalizeHeader_);
-        const regCol = acftHeaders.indexOf('REGISTRATION');
-        const currentTachCol = acftHeaders.indexOf('CURRENT_TACH');
-        const nextDueCol = acftHeaders.indexOf('NEXT_DUE_TACH');
-        const hoursToInspCol = acftHeaders.indexOf('HOURS_TO_INSPECTION');
-
-        if (regCol >= 0 && currentTachCol >= 0) {
-          for (let i = 1; i < acftValues.length; i++) {
-            const reg = String(acftValues[i][regCol] || '').trim().toUpperCase();
-            if (reg !== aircraftReg) continue;
-
-            const rowNo = i + 1;
-            aircraftSheet.getRange(rowNo, currentTachCol + 1).setValue(endTachNum);
-
-            if (nextDueCol >= 0 && hoursToInspCol >= 0) {
-              const nextDueNum = parseFloat(acftValues[i][nextDueCol]);
-              if (isFinite(nextDueNum)) {
-                const hrsRemaining = parseFloat((nextDueNum - endTachNum).toFixed(1));
-                aircraftSheet.getRange(rowNo, hoursToInspCol + 1).setValue(hrsRemaining);
-              }
-            }
-            break;
-          }
-        }
-      }
-    }
-  }
+  const savedRow = logSheet.getDataRange().getValues()[rowIdx - 1];
+  const aircraftTach = _debriefUpdateAircraftTach_(ss, savedRow);
 
   if (squawks) {
-    _toolsAddDebriefSquawksToAircraft_({
+    const discrepancies = _toolsAddDebriefSquawksToAircraft_({
       aircraftReg: String(data[rowIdx - 1][LOG_FLIGHT_COL.ACFT] || '').trim().toUpperCase(),
       squawks: squawks,
       reportDate: data[rowIdx - 1][LOG_FLIGHT_COL.DATE],
       tachAtReport: endTach,
       reportedBy: String(data[rowIdx - 1][LOG_FLIGHT_COL.PILOT] || '').trim(),
       sourceFlightLegId: flightLegId
-    });
+    }, { ss });
+    if (discrepancies.error) throw new Error(discrepancies.error);
   }
 
   try {
-    _dutyPersistOnboardAlunoRowsFromFlight_(ss, data[rowIdx - 1], flightLegId);
+    _dutyPersistOnboardAlunoRowsFromFlight_(ss, savedRow, flightLegId);
   } catch (eOnboard) {
     console.warn('recordDebriefLog: unable to persist onboard aluno duty rows', eOnboard);
   }
@@ -1641,18 +1678,21 @@ function _recordDebriefLog_(payload, sync) {
   let trainingChecksAdded = 0;
   if (trainingDebrief && String(trainingDebrief.flightResult || '').trim()) {
     const logRow = data[rowIdx - 1] || [];
-    const traineeName = String(trainingDebrief.traineeName || payload && payload.pilotName || logRow[LOG_FLIGHT_COL.PILOT] || '').trim();
-    trainingChecksAdded = _debr8AppendTrainingCheckouts_(ss, flightLegId, traineeName, trainingDebrief);
-    savePilotLessonEvaluation({
+    const training = _debriefTrainingIdentity_(ss, payload, logRow);
+    const traineeName = training.traineeName;
+    trainingChecksAdded = _debr8AppendTrainingCheckouts_(ss, flightLegId, traineeName, training,
+      { flightDate: safeDateStr(logRow[LOG_FLIGHT_COL.DATE]) });
+    const evaluation = savePilotLessonEvaluation({
       missionId: String(payload && payload.missionId || '').trim(),
       trainingCode: String(trainingDebrief.trainingCode || '').trim(),
       pilot: traineeName,
       aircraft: String(logRow[LOG_FLIGHT_COL.ACFT] || '').trim(),
-      missionDate: String(logRow[LOG_FLIGHT_COL.DATE] || '').trim(),
+      missionDate: safeDateStr(logRow[LOG_FLIGHT_COL.DATE]),
       sourceTab: 'TAB8_DEBRIEF',
       result: String(trainingDebrief.flightResult || '').trim().toUpperCase(),
       resultAt: new Date().toISOString()
-    });
+    }, { ss });
+    if (!evaluation.success) throw new Error(evaluation.error || 'Lesson evaluation was not saved.');
   }
 
   invalidateScheduledMissionsCache_();
@@ -1678,6 +1718,7 @@ function _recordDebriefLog_(payload, sync) {
     squawks: squawks,
     trainingDebrief: trainingDebrief,
     trainingChecksAdded: trainingChecksAdded,
+    aircraftTach: aircraftTach,
     totalTime: persistedTotalTime,
     debriefAt: new Date().toISOString(),
     postFlightEmail: postFlightEmail

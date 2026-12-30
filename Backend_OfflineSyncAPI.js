@@ -1,5 +1,5 @@
 function pwaOfflineSyncAPI(action, args) {
-  const reads = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'exportOfflineMissionPackage', 'reconcileFlightSyncOperation', 'recoverLegacyBriefingReceipt'];
+  const reads = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'exportOfflineMissionPackage', 'reconcileFlightSyncOperation', 'recoverLegacyBriefingReceipt', 'reconcileFlightSyncEffects'];
   if (!reads.includes(action) && action !== 'applyFlightSyncOperation') throw new Error('Unsupported offline synchronization action.');
   const expected = ['flightSyncReady', 'getFlightSyncReview'].includes(action) ? 0 : 1;
   if (!Array.isArray(args) || args.length !== expected) throw new Error('Invalid synchronization argument count.');
@@ -18,13 +18,14 @@ function pwaOfflineSyncAPI(action, args) {
   if (action === 'flightSyncReady') {
     const writesEnabled = PropertiesService.getScriptProperties().getProperty('ENABLE_OFFLINE_FLIGHT_SYNC') === '1';
     if (writesEnabled) _offlineSyncLedger_(ss);
-    return { authenticated: true, protocol: 1, actorKey, writesEnabled, backendVersion: 'offline-api-2026.12.29.1' };
+    return { authenticated: true, protocol: 1, actorKey, writesEnabled, backendVersion: 'offline-api-2026.12.30.1' };
   }
   if (action === 'getFlightSyncBaseline') {
     return { ..._offlineSyncBaseline_(ss, actor, args[0]), actorKey };
   }
   if (action === 'getFlightSyncReview') return _offlineSyncReview_(ss, actor);
   if (action === 'recoverLegacyBriefingReceipt') return _offlineSyncRecoverLegacyBriefing_(ss, actor, args[0]);
+  if (action === 'reconcileFlightSyncEffects') return _offlineSyncReconcileEffects_(ss, actor, args[0]);
   if (args[0]?.actorKey !== actorKey) {
     return { status: 'conflict', error: 'Queued operation has no matching authenticated account and spreadsheet binding. Review before resubmitting.' };
   }

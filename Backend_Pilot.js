@@ -135,8 +135,8 @@ function getPilotDutyPromptSnapshot(pilotName, dateYmd) {
   };
 }
 
-function savePilotDutyReport(payload) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+function savePilotDutyReport(payload, context) {
+  const ss = context ? context.ss : SpreadsheetApp.getActiveSpreadsheet();
   const sh = ss.getSheetByName(APP_SHEETS.DUTY_LOG);
   if (!sh) throw new Error("Sheet 'LOG_Duty' not found.");
 
@@ -178,7 +178,7 @@ function savePilotDutyReport(payload) {
     autoSummary: autoSummary,
     ignoredMorning: ignoredMorning,
     ignoredEvening: ignoredEvening,
-    updatedAt: new Date().toISOString()
+    updatedAt: (context && context.at ? context.at : new Date()).toISOString()
   };
 
   const row = [
@@ -190,7 +190,8 @@ function savePilotDutyReport(payload) {
     JSON.stringify(jsonPayload),
     description || summaryText
   ];
-  sh.appendRow(row);
+  if (context && context.rowNumber) sh.getRange(context.rowNumber, 1, 1, row.length).setValues([row]);
+  else sh.appendRow(row);
 
   return {
     success: true,
@@ -722,7 +723,7 @@ function deleteDutyAppEntry(payload) {
   }
 }
 
-function savePilotLessonEvaluation(payload) {
+function savePilotLessonEvaluation(payload, context) {
   try {
     var body = (payload && typeof payload === 'object') ? payload : {};
     var missionId = String(body.missionId || '').trim();
@@ -731,13 +732,13 @@ function savePilotLessonEvaluation(payload) {
       throw new Error('savePilotLessonEvaluation: missionId and trainingCode are required');
     }
 
-    var sheet = _lessonEvalSheet_();
+    var sheet = _lessonEvalSheet_(context && context.ss);
     var data = sheet.getDataRange().getValues();
     var headers = (data && data.length ? data[0] : _lessonEvalHeaders_()).map(function(h) { return String(h || '').trim(); });
     var map = _lessonEvalHeaderMap_(headers);
 
-    var now = new Date();
-    var actor = _lessonEvalActor_();
+    var now = context && context.at ? context.at : new Date();
+    var actor = context && context.actor ? context.actor : _lessonEvalActor_();
     var hasScores = Object.prototype.hasOwnProperty.call(body, 'scores');
     var hasNotes = Object.prototype.hasOwnProperty.call(body, 'notes');
     var scores = (body.scores && typeof body.scores === 'object') ? body.scores : {};
@@ -760,6 +761,13 @@ function savePilotLessonEvaluation(payload) {
     var row = new Array(headers.length).fill('');
     if (targetRow > 0) {
       row = sheet.getRange(targetRow, 1, 1, headers.length).getValues()[0];
+      if (context && context.preserveNewer && map.RESULT >= 0 && row[map.RESULT] &&
+          (map.RESULT_AT < 0 || !row[map.RESULT_AT])) throw new Error('Existing evaluation result has no timestamp; review required.');
+      if (context && context.preserveNewer && map.RESULT_AT >= 0 && row[map.RESULT_AT]) {
+        var savedAt = new Date(row[map.RESULT_AT]).getTime();
+        if (!Number.isFinite(savedAt)) throw new Error('Existing evaluation result timestamp needs review.');
+        if (savedAt >= now.getTime()) return { success: true, preserved: true, rowNumber: targetRow };
+      }
     }
 
     if (map.EVAL_ID >= 0 && !String(row[map.EVAL_ID] || '').trim()) row[map.EVAL_ID] = Utilities.getUuid();

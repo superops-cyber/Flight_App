@@ -72,6 +72,78 @@ npm run release:deploy:legacy
 
 ### Development flight replay (approval required before publishing)
 
+#### Phase 4A: database effects
+
+The prepared builds are `flightdeck-2026.12.30.1`, `flightdeck-shell-v19`
+and `offline-api-2026.12.30.1`. They are not published by local tests.
+The existing development write flag and spreadsheet ID remain unchanged.
+
+Debrief replay reuses the online tach, inspection, discrepancy/audit, onboard
+student duty, training checkout and lesson-result functions. Runway requests
+enter the existing supervisor queue as PENDING; they do not approve airports.
+Fuel cache adjustments and their fuel logs commit atomically, including
+standalone transactions without a flight leg. Ordinary pilot hours continue
+to derive from LOG_Flights; no redundant pilot duty row is created.
+The old online fuel endpoint also uses an atomic inventory/log batch.
+
+Database mutations and their effect outcomes commit in the existing Sheets
+batch with the original operation receipt. An interrupted or duplicate request
+cannot apply a second quantity adjustment. Failed effects roll back their staged
+writes and remain recoverable in the existing ledger, not silently discarded.
+`Deferred_Effects` now contains versioned per-effect statuses: `completed`,
+`not_applicable`, `pending`, `failed`, or `review_required`. Legacy string lists
+are displayed as pending verification without rewriting their receipts.
+
+Aircraft tach never decreases through flight replay. A demonstrably older
+flight cannot overwrite a later flight's tach. A lower latest reading or
+unprovable ordering remains review-required: resolve legitimate corrections
+through maintenance review, not by resubmitting the flight or clearing its receipt.
+Student auto-duty summaries aggregate all completed legs of the original date,
+while manually authored duty entries and existing lesson scores/notes are retained.
+Newer lesson results are not overwritten by older offline results.
+
+After review and deployment approval:
+
+1. Review the intended diffs, run the tests below, and upload the backend to the
+   **existing** Apps Script project. Create a version and manually update the
+   **existing API executable deployment**. Preserve its ID, OAuth configuration,
+   `OFFLINE_SYNC_DEV_SPREADSHEET_ID` and `ENABLE_OFFLINE_FLIGHT_SYNC=1`.
+2. Verify the existing DB_Aircraft tach/inspection columns, LOG_Audit, LOG_Duty,
+   DB_Fuel_Caches, DB_Fuel_Logs and RUNWAY_WALKTHROUGH_LOG schemas in development.
+   The existing schema helpers can create DB_Checks and DB_Flight_Lesson_Evals
+   inside the atomic batch when needed. No new ledger or sheet schema is required.
+3. Publish the PWA through its existing hosting workflow, check the visible
+   versions, then close/reopen all PWA windows after the flight. Do not clear
+   website data or force an active-flight update.
+4. Sign in as the receipt's original staff actor. Select **Reconcile database
+   effects** and explicitly authorize verification/reconciliation. Each eligible
+   entry is verified, then revalidated before committing database effects only.
+   Repeat safely after any interruption; never replay completed flight operations.
+   Original receipt IDs, fingerprints, revisions, timestamps and payloads remain
+   unchanged. Only review status/effect outcomes are updated.
+5. Inspect every effect outcome. A zero outbox does not mean all database effects
+   completed. The 26 existing live entries have not been accessed by these tests.
+   Missing original timestamps, changed flight/assignment revisions, missing
+   immutable identity, unverifiable legacy fingerprints or schema problems require
+   review. Historical fuel/runway entries lacking an original event timestamp
+   cannot be automatically executed. Do not substitute their sync/receipt time.
+
+No PWA replay or reconciliation sends emails, Google Chat or flight-following
+notifications. These remain explicitly review-required, including maintenance
+notification delivery. Normal online notification behavior is unchanged.
+
+Local regression commands:
+
+```powershell
+node --test scripts\test-offline-package.js scripts\test-airport-registration.js scripts\test-offline-effects.js
+# In the PWA checkout:
+node --test tests\*.test.cjs
+# With a local PWA server at localhost:8000:
+python tests\sync-recovery-browser.py
+python tests\offline-workflow-browser.py
+python tests\enroute-recovery-browser.py
+```
+
 #### Receipt recovery update
 
 #### Targeted ADS26-003-2 legacy briefing recovery
@@ -108,8 +180,8 @@ automatically. The report contains operational identifiers and error details;
 handle it as flight data and share it only with authorized personnel.
 
 After the update has activated, the application label is
-`flightdeck-2026.12.18.1`, the backend reports `offline-api-2026.12.18.1`,
-and the shell cache is `flightdeck-shell-v17`. The update waits until all app
+`flightdeck-2026.12.30.1`, the backend reports `offline-api-2026.12.30.1`,
+and the shell cache is `flightdeck-shell-v19`. The update waits until all app
 windows are closed; do not force activation during a flight.
 Use **Export sync diagnostics** for the local queue report. With the correct
 account authenticated, **Verify committed receipts** checks successive queued
@@ -121,10 +193,10 @@ manual investigation; keep the original iPad data and spreadsheet receipt.
 Do not assume that the 55 existing entries are all recoverable until their
 individual identity, receipt and fingerprint evidence has been checked.
 
-The local PWA now enables authenticated replay; the backend still requires
+The PWA enables authenticated replay; the backend still requires
 `ENABLE_OFFLINE_FLIGHT_SYNC=1`. No local test enables this property or writes
-to the development spreadsheet. Do not publish, configure or enable it until
-the application owner approves.
+to the development spreadsheet. The existing development environment is already
+enabled; do not change its properties during implementation/testing.
 
 After approval, in the existing development environment:
 
@@ -153,15 +225,14 @@ After approval, in the existing development environment:
    after expiry or app restart, the pilot must authorize again.
 7. Monitor the queue, matching receipts and `OFFLINE_SYNC_REVIEW`. Supported
    flight operations replay in order and stop at a conflict or failure.
-   Unsupported operations remain on the device as manual review; backend
-   deferred effects remain `NEEDS_REVIEW` and are not executed. Missing actor,
+   Unsupported operations remain on the device as manual review; database
+   effects have individual outcomes as described in Phase 4A above. Missing actor,
    revision or mission-creation bindings must be reviewed, not guessed. The
-   iPad's 24 entries have not been inspected and may include such entries.
+   current local entries have not been inspected and may include such entries.
    To pause further replay, disable the backend property and recheck readiness.
 
-Maintenance, tach, duty, notifications and other deferred business effects
-are not completed by this milestone. Do not assume an empty eligible queue
-means those effects have occurred.
+Notifications remain deferred. Do not assume an empty eligible queue means all
+database effects completed; inspect the per-effect outcomes.
 
 The offline sync API uses the `OFFLINE_SYNC_DEV_SPREADSHEET_ID` Script Property.
 Set it in the existing development Flight App project, to the bare ID of the

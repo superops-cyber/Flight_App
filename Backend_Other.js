@@ -5131,9 +5131,9 @@ function submitRunwaySurvey(payload) {
   }
 }
 
-function submitRunwayApprovalRequest(payload) {
+function submitRunwayApprovalRequest(payload, context) {
   try {
-    const schema = _ensureRunwayWalkthroughLogSchema_();
+    const schema = _ensureRunwayWalkthroughLogSchema_(context && context.ss);
     const logSheet = schema.sheet;
     const idx = schema.idx;
 
@@ -5160,8 +5160,11 @@ function submitRunwayApprovalRequest(payload) {
       return { success: false, error: 'Cutdown area is required for runway approval requests.' };
     }
 
-    const stagingId = 'APPROVAL_' + new Date().getTime() + '_' + icao + '_' + rwyIdent.replace(/\s+/g, '');
-    const nowIso = new Date().toISOString();
+    const stagingId = 'APPROVAL_' + (context && context.operationId ? context.operationId : new Date().getTime()) + '_' + icao + '_' + rwyIdent.replace(/\s+/g, '');
+    const nowIso = (context && context.at ? context.at : new Date()).toISOString();
+    if (context && logSheet.getDataRange().getValues().slice(1).some(row => row[idx.STAGING_ID] === stagingId)) {
+      return { success: true, stagingId: stagingId, duplicate: true };
+    }
 
     const row = new Array(schema.headers.length).fill('');
     row[idx.STAGING_ID] = stagingId;

@@ -187,15 +187,110 @@ function _offlineSyncReconcile_(ss, actor, op) {
     const rows = _offlineSyncLedger_(ss).rows.filter(row => row[0] === op.id);
     if (!rows.length) return { status: 'not-found', error: 'No committed receipt found; operation remains queued.' };
     let leg;
-    try { leg = _offlineSyncLeg_(ss, actor, op.flightLegId); }
+    const standaloneFuel = op.method === 'logFuelChange' && !op.flightLegId && !op.args[4];
+    try { if (!standaloneFuel) leg = _offlineSyncLeg_(ss, actor, op.flightLegId); }
     catch (error) { return { status: 'conflict', error: error.message }; }
-    if (String(op.missionCreationId || '') !== leg.missionCreationId ||
+    if ((leg && String(op.missionCreationId || '') !== leg.missionCreationId) ||
         rows.length !== 1 || !_offlineSyncReceiptMatches_(rows[0], op, actor)) {
       return { status: 'conflict', error: 'Receipt or mission identity does not match; operation remains queued.' };
     }
     return { status: 'persisted', operationId: op.id, flightLegId: op.flightLegId,
       revision: rows[0][4], duplicate: true };
   } finally { lock.releaseLock(); }
+}
+
+function _offlineSyncReconcileEffects_(ss, actor, request) {
+  const fail = error => ({ status: 'review_required', error });
+  if (PropertiesService.getScriptProperties().getProperty('ENABLE_OFFLINE_FLIGHT_SYNC') !== '1') {
+    return fail('Offline flight synchronization is disabled.');
+  }
+  if (!request || !/^[a-zA-Z0-9_-]{16,100}$/.test(request.operationId || '')) return fail('A valid operation ID is required.');
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) return { status: 'retry', error: 'Another update is in progress.' };
+  try {
+    const ledger = _offlineSyncLedger_(ss);
+    const matches = ledger.rows.map((row, i) => ({ row, i })).filter(item => item.row[0] === request.operationId);
+    if (matches.length !== 1 || matches[0].row[2] !== actor.email) return fail('Exactly one receipt for this authenticated actor is required.');
+    const { row, i } = matches[0];
+    if (!row[3] || !row[4] || !row[5] || !Number.isFinite(new Date(row[5]).getTime())) {
+      return fail('A complete original committed receipt is required.');
+    }
+    if (!['recordDebriefLog', 'submitRunwayApprovalRequest', 'logFuelChange'].includes(row[6])) {
+      return fail('No eligible Phase 4A database effects. Historical notifications will not be sent.');
+    }
+    const previous = JSON.parse(row[8]);
+    if (previous?.version === 1 && previous.items.every(item => ['completed', 'not_applicable', 'review_required'].includes(item.status)) &&
+        previous.items.every(item => item.status !== 'review_required' || item.key === 'external_notifications')) {
+      return { status: 'completed', operationId: row[0], effects: previous, duplicate: true };
+    }
+    const args = JSON.parse(row[9]);
+    if (!Array.isArray(args)) return fail('Original arguments are missing.');
+    const leg = row[1] ? _offlineSyncLeg_(ss, actor, row[1]) : null;
+    if (leg && (!leg.missionCreationId || leg.index < 0)) return fail('Committed flight and immutable mission identity are required.');
+    const flightRow = leg && leg.grid[leg.index];
+    const load = flightRow ? JSON.parse(flightRow[LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] || '{}') : {};
+    const eventAt = previous?.version === 1 ? previous.eventAt :
+      row[6] === 'recordDebriefLog' ? load.debrief?.debriefAt : '';
+    if (!eventAt || !Number.isFinite(new Date(eventAt).getTime())) return fail('Original event timestamp is unavailable; manual review required.');
+    const op = { id: row[0], flightLegId: row[1], method: row[6], args, queuedAt: eventAt,
+      missionCreationId: previous?.version === 1 ? previous.missionCreationId : leg?.missionCreationId || '' };
+    if ((leg && op.missionCreationId !== leg.missionCreationId) || !_offlineSyncReceiptMatches_(row, op, actor)) {
+      return fail('Original receipt fingerprint or mission creation identity could not be verified.');
+    }
+    if (op.method === 'recordDebriefLog') {
+      const body = args[0];
+      if (_offlineSyncRevision_(actor, leg) !== row[4]) return fail('Committed flight or assignment revision changed; review is required.');
+      if (body.flightLegId !== op.flightLegId || load.debrief?.debriefAt !== eventAt) {
+        return fail('Committed debrief identity/timestamp no longer matches.');
+      }
+      const fields = { endTach: 'END_TACH', fuelEnd: 'FUEL_END', fuelUsed: 'FUEL_USED',
+        airborne: 'AIRBORNE', landed: 'LANDED', brakesRelease: 'BRAKES_RELEASE', brakesApplied: 'BRAKES_APPLIED' };
+      for (const [key, column] of Object.entries(fields)) {
+        if (body[key] == null || body[key] === '') continue;
+        const saved = flightRow[LOG_FLIGHT_COL[column]];
+        if (['endTach', 'fuelEnd', 'fuelUsed'].includes(key) ? saved === '' || Number(saved) !== Number(body[key])
+          : String(saved) !== String(body[key])) return fail('Committed flight differs: ' + key);
+      }
+      const squawks = String(body.squawks || '').split(/[\n,;]+/).map(s => s.trim()).filter(Boolean).join(', ');
+      if (String(flightRow[LOG_FLIGHT_COL.SQUAWKS] || '') !== squawks ||
+          _offlineSyncCanonical_(load.debrief.trainingDebrief || null) !== _offlineSyncCanonical_(body.trainingDebrief || null)) {
+        return fail('Committed maintenance/training payload differs.');
+      }
+    }
+    const evidence = _offlineSyncDigest_([row, leg ? _offlineSyncRevision_(actor, leg) : null]);
+    if (request.authorized !== true) return { status: 'verified', operationId: row[0], evidence };
+    if (request.evidence !== evidence) return fail('Receipt or flight changed after verification. Verify again.');
+    const sync = _offlineSyncStage_(ss, leg, new Date(eventAt));
+    if (flightRow) sync.debrief = { flightRow, payload: args[0] };
+    const effects = _offlineSyncEffects_(sync, actor, op, previous);
+    const values = [_offlineSyncEffectStatus_(effects), JSON.stringify(effects)];
+    if (sync.requests.length) {
+      const recoveryId = row[0] + ':effects:' + _offlineSyncDigest_(row[8]);
+      _offlineSyncAddMetadata_(sync.requests, recoveryId);
+    }
+    sync.requests.push({ updateCells: { start: { sheetId: ledger.sheet.getSheetId(), rowIndex: i + 1, columnIndex: 7 },
+      rows: [{ values: values.map(value => _offlineSyncCell_(value)) }], fields: 'userEnteredValue' } });
+    try { Sheets.Spreadsheets.batchUpdate({ requests: sync.requests }, ss.getId()); }
+    catch (error) {
+      console.warn('Effect reconciliation batch was not confirmed:', row[0], error.message);
+      return { status: 'retry', error: 'Effects were not confirmed. Reverify before retrying; original receipt is preserved.' };
+    }
+    const unfinished = effects.items.filter(item => item.key !== 'external_notifications' &&
+      !['completed', 'not_applicable'].includes(item.status));
+    return { status: unfinished.length ? 'review_required' : 'completed', operationId: row[0], effects,
+      ...(unfinished.length ? { error: unfinished.map(item => item.key + ': ' + item.status + (item.detail ? ' - ' + item.detail : '')).join('; ') } : {}) };
+  } catch (error) {
+    console.warn('Deferred database effect reconciliation stopped:', request.operationId, error.message);
+    return fail(error.message);
+  } finally { lock.releaseLock(); }
+}
+
+function _offlineSyncAddMetadata_(requests, operationId) {
+  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, operationId, Utilities.Charset.UTF_8);
+  const metadataId = (((bytes[0] & 127) * 16777216 + (bytes[1] & 255) * 65536 +
+    (bytes[2] & 255) * 256 + (bytes[3] & 255)) || 1);
+  requests.push({ createDeveloperMetadata: { developerMetadata: { metadataId,
+    metadataKey: 'offline_flight_operation', metadataValue: operationId, visibility: 'DOCUMENT', location: { spreadsheet: true } } } });
 }
 
 function _offlineSyncLeg_(ss, actor, id) {
@@ -263,8 +358,24 @@ function _offlineSyncLedger_(ss) {
 
 function _offlineSyncReview_(ss, actor) {
   return _offlineSyncLedger_(ss).rows
-    .filter(row => row[2] === actor.email && row[7] === 'NEEDS_REVIEW')
-    .map(row => ({ operationId: row[0], flightLegId: row[1], method: row[6], effects: JSON.parse(row[8]) }));
+    .filter(row => row[2] === actor.email && row[7])
+    .map(row => ({ operationId: row[0], flightLegId: row[1], method: row[6], status: row[7],
+      effects: _offlineSyncEffectReport_(JSON.parse(row[8])) }));
+}
+
+function _offlineSyncEffectReport_(saved) {
+  if (saved && saved.version === 1) return saved;
+  const keys = {
+    'Aircraft maintenance and tach': ['aircraft_tach', 'maintenance_discrepancies'],
+    'Duty records': ['student_duty'],
+    'Training records and lesson evaluation': ['training_checkouts', 'training_evaluation'],
+    'Runway approval': ['runway_approval_request'], 'Fuel inventory': ['fuel_inventory']
+  };
+  return { version: 0, items: (Array.isArray(saved) ? saved : []).flatMap(label =>
+    (keys[label] || ['external_notifications']).map(key => ({
+      key, status: key === 'external_notifications' ? 'review_required' : 'pending',
+      detail: key === 'external_notifications' ? 'Deferred external delivery is outside Phase 4A.' : 'Original receipt and flight verification required.'
+    }))) };
 }
 
 function _offlineSyncCell_(value, zone) {
@@ -282,23 +393,46 @@ function _offlineSyncCell_(value, zone) {
 }
 
 function _offlineSyncStage_(ss, leg, at) {
-  const dispatch = ss.getSheetByName(APP_SHEETS.DISPATCH);
-  const grids = { [APP_SHEETS.LOG_FLIGHTS]: leg.grid, [APP_SHEETS.DISPATCH]: leg.dispatchGrid };
+  const tables = new Map();
+  if (leg) {
+    tables.set(APP_SHEETS.LOG_FLIGHTS, { sheet: leg.sheet, grid: leg.grid });
+    tables.set(APP_SHEETS.DISPATCH, { sheet: ss.getSheetByName(APP_SHEETS.DISPATCH), grid: leg.dispatchGrid });
+  }
   const requests = [];
   const zone = ss.getSpreadsheetTimeZone();
-  const stage = (sheet, grid) => ({
+  const allowed = [APP_SHEETS.LOG_FLIGHTS, APP_SHEETS.DISPATCH, APP_SHEETS.AIRCRAFT, APP_SHEETS.AUDIT,
+    APP_SHEETS.DUTY_LOG, APP_SHEETS.PILOTS, APP_SHEETS.CHECKS, APP_SHEETS.FLIGHT_LESSON_EVALS || 'DB_Flight_Lesson_Evals',
+    APP_SHEETS.FUEL_LOGS, APP_SHEETS.FUEL_CACHES, APP_SHEETS.TRANSACTIONS, 'RUNWAY_WALKTHROUGH_LOG'];
+  const ensureSize = (sheet, rows, columns) => {
+    [['ROWS', rows, sheet.getMaxRows ? sheet.getMaxRows() : Infinity],
+      ['COLUMNS', columns, sheet.getMaxColumns ? sheet.getMaxColumns() : Infinity]].forEach(([dimension, required, size]) => {
+      const staged = requests.reduce((sum, request) => sum + (request.appendDimension?.sheetId === sheet.getSheetId() &&
+        request.appendDimension.dimension === dimension ? request.appendDimension.length : 0), 0);
+      if (required > size + staged) requests.push({ appendDimension: {
+        sheetId: sheet.getSheetId(), dimension, length: required - size - staged } });
+    });
+  };
+  const stage = ({ sheet, grid }) => ({
+    getSheetId: () => sheet.getSheetId(),
+    getLastRow: () => grid.length,
+    getLastColumn: () => Math.max(0, ...grid.map(row => row.length)),
+    setFrozenRows() {},
     getDataRange: () => ({ getValues: () => grid.map(row => row.slice()) }),
     appendRow(row) {
-      if (sheet !== leg.sheet || leg.index >= 0) throw new Error('Unexpected flight-log append.');
-      const padded = Array.from({ length: Math.max(grid[0].length, row.length) }, (_, index) => row[index] ?? '');
+      if (leg && sheet === leg.sheet && leg.index >= 0) throw new Error('Unexpected flight-log append.');
+      const padded = Array.from({ length: Math.max(grid[0]?.length || 0, row.length) }, (_, index) => row[index] ?? '');
+      ensureSize(sheet, grid.length + 1, padded.length);
       const cells = padded.map(value => _offlineSyncCell_(value, zone));
       requests.push({ appendCells: { sheetId: sheet.getSheetId(), rows: [{ values: cells }],
         fields: 'userEnteredValue,userEnteredFormat.numberFormat' } });
       grid.push(padded);
-      leg.index = grid.length - 1;
+      if (leg && sheet === leg.sheet) leg.index = grid.length - 1;
     },
-    getRange(row, col) {
+    getRange(row, col, height = 1, width = 1) {
       const put = (r, c, value) => {
+        ensureSize(sheet, r, c);
+        while (grid.length < r) grid.push([]);
+        while (grid[r - 1].length < c) grid[r - 1].push('');
         if (JSON.stringify(grid[r - 1][c - 1]) === JSON.stringify(value)) return;
         const cell = _offlineSyncCell_(value, zone);
         grid[r - 1][c - 1] = value;
@@ -306,15 +440,118 @@ function _offlineSyncStage_(ss, leg, at) {
           rows: [{ values: [cell] }],
           fields: cell.userEnteredFormat ? 'userEnteredValue,userEnteredFormat.numberFormat' : 'userEnteredValue' } });
       };
-      return { getValue: () => grid[row - 1][col - 1], setValue: value => put(row, col, value),
+      const range = { getValue: () => grid[row - 1]?.[col - 1] ?? '',
+        getValues: () => Array.from({ length: height }, (_, r) =>
+          Array.from({ length: width }, (_, c) => grid[row + r - 1]?.[col + c - 1] ?? '')),
+        setValue: value => put(row, col, value),
         setValues: values => values.forEach((line, r) => line.forEach((value, c) => put(row + r, col + c, value))) };
+      ['setFontWeight', 'setBackground', 'setFontColor'].forEach(name => { range[name] = () => range; });
+      return range;
     }
   });
-  return { at, requests, ss: { getSheetByName: name => {
-    if (name === APP_SHEETS.LOG_FLIGHTS) return stage(leg.sheet, grids[name]);
-    if (name === APP_SHEETS.DISPATCH) return stage(dispatch, grids[name]);
-    throw new Error('Unexpected synchronization write target.');
-  } } };
+  return { at, requests,
+    savepoint() {
+      const count = requests.length;
+      const saved = new Map([...tables].map(([name, entry]) => [name, entry.grid.map(row => row.slice())]));
+      return () => {
+        requests.splice(count);
+        for (const [name, entry] of tables) {
+          if (!saved.has(name)) tables.delete(name);
+          else entry.grid.splice(0, entry.grid.length, ...saved.get(name));
+        }
+      };
+    },
+    ss: { getId: () => ss.getId(), getSpreadsheetTimeZone: () => zone,
+      getSheetByName(name) {
+        if (!allowed.includes(name)) throw new Error('Unexpected synchronization sheet: ' + name);
+        if (!tables.has(name)) {
+          const sheet = ss.getSheetByName(name);
+          if (!sheet) return null;
+          tables.set(name, { sheet, grid: sheet.getDataRange().getValues() });
+        }
+        return stage(tables.get(name));
+      },
+      insertSheet(name) {
+        if (![APP_SHEETS.CHECKS, APP_SHEETS.FLIGHT_LESSON_EVALS || 'DB_Flight_Lesson_Evals'].includes(name)) {
+          throw new Error('Provision the required development sheet: ' + name);
+        }
+        if (this.getSheetByName(name)) throw new Error('Sheet already exists: ' + name);
+        const sheetId = Math.floor(Math.random() * 1000000000) + 1;
+        requests.push({ addSheet: { properties: { sheetId, title: name } } });
+        tables.set(name, { sheet: { getSheetId: () => sheetId, getMaxRows: () => 1000, getMaxColumns: () => 26 }, grid: [] });
+        return stage(tables.get(name));
+      } } };
+}
+
+function _offlineSyncEffects_(sync, actor, op, previous) {
+  const old = previous && previous.version === 1 ? previous : null;
+  const state = { version: 1, eventAt: sync.at.toISOString(), missionCreationId: op.missionCreationId || '', items: [] };
+  const context = { ss: sync.ss, at: sync.at, actor: actor.email, suppressNotifications: true, operationId: op.id };
+  const effect = (key, applicable, run) => {
+    const saved = old && old.items.find(item => item.key === key);
+    if (saved && ['completed', 'not_applicable'].includes(saved.status)) { state.items.push(saved); return; }
+    if (!applicable) { state.items.push({ key, status: 'not_applicable' }); return; }
+    const rollback = sync.savepoint();
+    try {
+      const result = run();
+      if (result?.success === false || result?.error) throw new Error(result.error || 'Business effect was rejected.');
+      state.items.push({ key, status: result?.status || 'completed', ...(result?.detail ? { detail: result.detail } : {}) });
+    } catch (error) {
+      rollback();
+      console.warn('Offline database effect failed:', op.id, key, error.message);
+      state.items.push({ key, status: 'failed', detail: error.message });
+    }
+  };
+  const body = op.args[0];
+  if (op.method === 'recordDebriefLog') {
+    const row = sync.debrief.flightRow;
+    const flightId = op.flightLegId;
+    const training = body.trainingDebrief;
+    effect('aircraft_tach', true, () => _debriefUpdateAircraftTach_(sync.ss, row));
+    effect('maintenance_discrepancies', !!String(row[LOG_FLIGHT_COL.SQUAWKS] || '').trim(), () =>
+      _toolsAddDebriefSquawksToAircraft_({ aircraftReg: row[LOG_FLIGHT_COL.ACFT], squawks: row[LOG_FLIGHT_COL.SQUAWKS],
+        reportDate: row[LOG_FLIGHT_COL.DATE], tachAtReport: row[LOG_FLIGHT_COL.END_TACH],
+        reportedBy: row[LOG_FLIGHT_COL.PILOT], sourceFlightLegId: flightId }, context));
+    effect('student_duty', true, () => {
+      const result = _dutyPersistOnboardAlunoRowsFromFlight_(sync.ss, row, flightId, context);
+      if (result.some(item => item?.success === false || item?.error)) throw new Error('Student duty save failed.');
+      return { status: result.length ? 'completed' : 'not_applicable' };
+    });
+    effect('training_checkouts', !!training?.flightResult &&
+      !!training?.runwayChecks?.some(item => item?.successful && item?.icao && Number(item?.landings) > 0), () => {
+      const identity = _debriefTrainingIdentity_(sync.ss, body, row);
+      return _debr8AppendTrainingCheckouts_(sync.ss, flightId, identity.traineeName, identity,
+        { ...context, flightDate: safeDateStr(row[LOG_FLIGHT_COL.DATE]) });
+    });
+    effect('training_evaluation', !!training?.flightResult, () => {
+      const identity = _debriefTrainingIdentity_(sync.ss, body, row);
+      if (!safeDateStr(row[LOG_FLIGHT_COL.DATE])) throw new Error('Original flight date is required for lesson results.');
+      return savePilotLessonEvaluation({ missionId: body.missionId || missionIdFromFlightLeg_(flightId),
+        trainingCode: training.trainingCode, pilot: identity.traineeName, aircraft: row[LOG_FLIGHT_COL.ACFT],
+        missionDate: safeDateStr(row[LOG_FLIGHT_COL.DATE]), sourceTab: 'TAB8_DEBRIEF',
+        result: String(training.flightResult).trim().toUpperCase(), resultAt: sync.at.toISOString() },
+      { ...context, preserveNewer: true });
+    });
+  }
+  if (op.method === 'submitRunwayApprovalRequest') {
+    effect('runway_approval_request', true, () => submitRunwayApprovalRequest(body, context));
+  }
+  if (op.method === 'logFuelChange') {
+    effect('fuel_inventory', true, () => {
+      const result = logFuelChange(op.args[0], op.args[1], op.args[2], op.args[3], op.args[4] || '', context);
+      if (result !== true) throw new Error('Fuel inventory did not confirm the change.');
+    });
+  }
+  if (['recordDebriefLog', 'sendFlightFollowMessage', 'sendEnroutePositionReport', 'sendDispatchEmail'].includes(op.method) ||
+      op.method === 'releaseBrakes' && (body.chatMessage || body.webhookUrl)) {
+    state.items.push({ key: 'external_notifications', status: 'review_required',
+      detail: 'External notifications are excluded from Phase 4A; no historical delivery attempted.' });
+  }
+  return state;
+}
+
+function _offlineSyncEffectStatus_(state) {
+  return state.items.some(item => !['completed', 'not_applicable'].includes(item.status)) ? 'NEEDS_REVIEW' : 'COMPLETED';
 }
 
 function _offlineSyncApply_(ss, actor, op) {
@@ -329,27 +566,29 @@ function _offlineSyncApply_(ss, actor, op) {
     recordTouchAndGo: [1, _recordTouchAndGo_], saveTakeoffRollToLog: [2, _saveTakeoffRollToLog_],
     recordArrivalOnBlocks: [1, _recordArrivalOnBlocks_], recordDebriefLog: [1, _recordDebriefLog_]
   };
-  const review = {
-    submitRunwayApprovalRequest: 'Runway approval', sendFlightFollowMessage: 'Flight-follow notification',
-    sendEnroutePositionReport: 'Position-report notification', sendDispatchEmail: 'Dispatch email', logFuelChange: 'Fuel inventory'
-  };
+  const effectMethods = ['submitRunwayApprovalRequest', 'sendFlightFollowMessage',
+    'sendEnroutePositionReport', 'sendDispatchEmail', 'logFuelChange'];
   const method = Object.prototype.hasOwnProperty.call(methods, op.method) ? methods[op.method] : null;
-  const reviewOnly = Object.prototype.hasOwnProperty.call(review, op.method);
-  if (!method && !reviewOnly) return reject('rejected', 'Action is not supported by flight synchronization.');
+  const effectMethod = effectMethods.includes(op.method);
+  if (!method && !effectMethod) return reject('rejected', 'Action is not supported by flight synchronization.');
   const body = method && op.args[method[0] - 1];
   const id = op.flightLegId;
+  const standaloneFuel = op.method === 'logFuelChange' && !id && !op.args[4];
   const at = new Date(op.queuedAt);
   if ((method && (!body || typeof body !== 'object' || Array.isArray(body) || op.args.length !== method[0] ||
       (method[0] === 2 ? op.args[0] : body.flightLegId) !== id)) || !Number.isFinite(at.getTime())) {
     return reject('rejected', 'Invalid flight operation arguments.');
   }
-  const effects = reviewOnly ? [review[op.method]] : [];
-  if (op.method === 'releaseBrakes' && (body.chatMessage || body.webhookUrl)) effects.push('Google Chat');
-  if (op.method === 'recordDebriefLog') {
-    effects.push('Aircraft maintenance and tach', 'Duty records', 'Post-flight email eligibility');
-    if (body.trainingDebrief?.flightResult) effects.push('Training records and lesson evaluation');
+  if (op.method === 'logFuelChange' && (op.args.length < 4 || op.args.length > 5 ||
+      typeof op.args[0] !== 'string' || typeof op.args[1] !== 'number' || !Number.isFinite(op.args[1]) || op.args[1] === 0 ||
+      !op.args[2] || !op.args[3] || String(op.args[4] || '') !== String(id || ''))) {
+    return reject('rejected', 'Invalid fuel transaction arguments.');
   }
-  const reviewPayload = effects.length ? JSON.stringify(op.args, (key, value) => key === 'webhookUrl' ? undefined : value) : '';
+  if (op.method === 'submitRunwayApprovalRequest' && (op.args.length !== 1 || !op.args[0] ||
+      op.args[0].flightLegId !== id)) return reject('rejected', 'Runway request must identify its flight leg.');
+  const hasEffects = effectMethod || op.method === 'recordDebriefLog' ||
+    op.method === 'releaseBrakes' && (body.chatMessage || body.webhookUrl);
+  const reviewPayload = hasEffects ? JSON.stringify(op.args, (key, value) => key === 'webhookUrl' ? undefined : value) : '';
   if (reviewPayload.length > 49000) return reject('rejected', 'Deferred review payload exceeds the ledger cell limit.');
   const digest = _offlineSyncRequestDigest_(op);
   const lock = LockService.getScriptLock();
@@ -358,9 +597,9 @@ function _offlineSyncApply_(ss, actor, op) {
     const ledger = _offlineSyncLedger_(ss);
     const existing = ledger.rows.filter(row => row[0] === op.id);
     let leg;
-    try { leg = _offlineSyncLeg_(ss, actor, id); }
+    try { if (!standaloneFuel) leg = _offlineSyncLeg_(ss, actor, id); }
     catch (error) { return reject('conflict', error.message); }
-    if (String(op.missionCreationId || '') !== leg.missionCreationId) {
+    if (leg && String(op.missionCreationId || '') !== leg.missionCreationId) {
       return reject('conflict', 'Mission was replaced. This operation belongs to a different mission creation.');
     }
     const acknowledge = (revision, duplicate) => ({
@@ -371,10 +610,10 @@ function _offlineSyncApply_(ss, actor, op) {
       return existing.length === 1 && _offlineSyncReceiptMatches_(row, op, actor)
         ? acknowledge(row[4], true) : reject('conflict', 'Operation ID already belongs to a different request.');
     }
-    if (!op.revision || op.revision !== _offlineSyncRevision_(actor, leg)) {
+    if (!standaloneFuel && (!op.revision || op.revision !== _offlineSyncRevision_(actor, leg))) {
       return reject('conflict', 'Missing baseline or the flight log/assignment changed. Review before resubmitting.');
     }
-    if (leg.index < 0 && op.method !== 'saveMissionToLog') {
+    if (leg && leg.index < 0 && !['saveMissionToLog', 'submitRunwayApprovalRequest', 'logFuelChange'].includes(op.method)) {
       return reject('conflict', 'The flight log must be created by the original Briefing save first.');
     }
     if (body?.missionId && body.missionId !== leg.missionId) return reject('rejected', 'Mission does not match the flight leg.');
@@ -387,16 +626,13 @@ function _offlineSyncApply_(ss, actor, op) {
           return reject('rejected', 'Flight log or Dispatch update was rejected.');
         }
       }
-      revision = _offlineSyncRevision_(actor, leg);
+      revision = standaloneFuel ? 'fuel:' + digest : _offlineSyncRevision_(actor, leg);
     } catch (error) { return reject('rejected', error.message); }
-    const values = [op.id, id, actor.email, digest, revision, new Date().toISOString(), op.method,
-      effects.length ? 'NEEDS_REVIEW' : '', JSON.stringify(effects), reviewPayload];
+    const effects = _offlineSyncEffects_(sync, actor, op);
+    const values = [op.id, id || '', actor.email, digest, revision, new Date().toISOString(), op.method,
+      effects.items.length ? _offlineSyncEffectStatus_(effects) : '', JSON.stringify(effects), reviewPayload];
     // The spreadsheet enforces metadata ID uniqueness even if a timed-out batch later commits.
-    const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, op.id, Utilities.Charset.UTF_8);
-    const metadataId = (((bytes[0] & 127) * 16777216 + (bytes[1] & 255) * 65536 +
-      (bytes[2] & 255) * 256 + (bytes[3] & 255)) || 1);
-    sync.requests.push({ createDeveloperMetadata: { developerMetadata: { metadataId,
-      metadataKey: 'offline_flight_operation', metadataValue: op.id, visibility: 'DOCUMENT', location: { spreadsheet: true } } } });
+    _offlineSyncAddMetadata_(sync.requests, op.id);
     sync.requests.push({ appendCells: { sheetId: ledger.sheet.getSheetId(),
       rows: [{ values: values.map(value => _offlineSyncCell_(value)) }], fields: 'userEnteredValue' } });
     // The row changes, receipt and deferred review entry commit together or not at all.
@@ -409,6 +645,6 @@ function _offlineSyncApply_(ss, actor, op) {
       try { invalidateScheduledMissionsCache_(); }
       catch (error) { console.warn('Flight committed; Dispatch cache invalidation failed:', error.message); }
     }
-    return acknowledge(revision, false);
+    return { ...acknowledge(revision, false), effects };
   } finally { lock.releaseLock(); }
 }

@@ -875,7 +875,7 @@ function _verifyMxApprovalPassword_(password) {
   return true;
 }
 
-function _resolveTrainingStudentNameFromDispatchRow_(dispatchRow) {
+function _resolveTrainingStudentNameFromDispatchRow_(dispatchRow, ss) {
   if (!dispatchRow) return '';
 
   var rawIdx = typeof DISPATCH_COL !== 'undefined' ? DISPATCH_COL.RAW_DATA : -1;
@@ -904,25 +904,26 @@ function _resolveTrainingStudentNameFromDispatchRow_(dispatchRow) {
   var copilotIdx = typeof DISPATCH_COL !== 'undefined' ? DISPATCH_COL.COPILOT : -1;
   if (copilotIdx >= 0) {
     var copilotName = String(dispatchRow[copilotIdx] || '').trim();
-    if (copilotName && _resolveBillableAlunoNameFromPilotsSheet_(copilotName)) return copilotName;
+    if (copilotName && _resolveBillableAlunoNameFromPilotsSheet_(copilotName, ss)) return copilotName;
   }
 
   return '';
 }
 
-function _resolveBillableAlunoNameFromPilotsSheet_(pilotName) {
+function _resolveBillableAlunoNameFromPilotsSheet_(pilotName, spreadsheet) {
   var target = String(pilotName || '').trim().toUpperCase();
   if (!target) return '';
 
   try {
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet();
     var pilotsSh = ss.getSheetByName(APP_SHEETS.PILOTS);
     if (!pilotsSh) return '';
 
-    var headers = _toolsEnsurePilotStudentHeaders_(pilotsSh);
+    var headers = spreadsheet ? _toolsSheetHeaderRow_(pilotsSh) : _toolsEnsurePilotStudentHeaders_(pilotsSh);
     var data = pilotsSh.getDataRange().getValues();
     var nameIdx = _toolsHeaderIndexFromCandidates_(headers, ['PILOT_NAME', 'PILOT', 'NAME', 'STUDENT_NAME', 'NOME']);
     var personTypeIdx = _toolsHeaderIndexFromCandidates_(headers, ['PERSON_TYPE']);
+    if (spreadsheet && (nameIdx < 0 || personTypeIdx < 0)) throw new Error('Pilot name and PERSON_TYPE columns are required for student duty.');
 
     for (var i = 1; i < data.length; i++) {
       var rowName = nameIdx >= 0 ? String(data[i][nameIdx] || '').trim().toUpperCase() : '';
@@ -932,7 +933,7 @@ function _resolveBillableAlunoNameFromPilotsSheet_(pilotName) {
       if (personType === 'ALUNO' || personType === 'STUDENT') return String(pilotName || '').trim();
       return '';
     }
-  } catch (e) {}
+  } catch (e) { if (spreadsheet) throw e; }
 
   return '';
 }
@@ -988,8 +989,8 @@ function _pilotRunwayCheckHeaders_() {
   ];
 }
 
-function _pilotRunwayChecksSheet_() {
-  return _ensureToolsSchemaSheet_(APP_SHEETS.CHECKS, _pilotRunwayCheckHeaders_(), '#2c3e50');
+function _pilotRunwayChecksSheet_(ss) {
+  return _ensureToolsSchemaSheet_(APP_SHEETS.CHECKS, _pilotRunwayCheckHeaders_(), '#2c3e50', ss);
 }
 
 function _checksNormalizeIcaoToken_(value) {
@@ -1404,6 +1405,8 @@ function _dutyDailyFlightSummary_(ss, pilotName, ymd, options) {
       summary.totalFlightHours += flightHours;
       summary.flights.push({
         flightId: flightId,
+        airborne: String(row[LOG_FLIGHT_COL.AIRBORNE] || '').trim(),
+        landed: String(row[LOG_FLIGHT_COL.LANDED] || '').trim(),
         acft: acft,
         from: from,
         to: to,
@@ -2717,8 +2720,8 @@ function _lessonEvalHeaders_() {
   ];
 }
 
-function _lessonEvalSheet_() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+function _lessonEvalSheet_(spreadsheet) {
+  var ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet();
   var sheetName = APP_SHEETS.FLIGHT_LESSON_EVALS || 'DB_Flight_Lesson_Evals';
   return _schemaEnsureSheetHeaders_(ss, sheetName, _lessonEvalHeaders_()).sheet;
 }
@@ -3643,16 +3646,18 @@ function _debr8TrainingStaffRecord_(ss, pilotName) {
   return null;
 }
 
-function _debr8AppendTrainingCheckouts_(ss, flightLegId, pilotName, trainingDebrief) {
-  const checksSheet = _pilotRunwayChecksSheet_();
+function _debr8AppendTrainingCheckouts_(ss, flightLegId, pilotName, trainingDebrief, context) {
+  if (context && !context.flightDate) throw new Error('Original flight date is required for training checkouts.');
+  const checksSheet = _pilotRunwayChecksSheet_(ss);
   const headers = _toolsSheetHeaderRow_(checksSheet);
   const rows = checksSheet.getDataRange().getValues();
   const traineeName = String(trainingDebrief && trainingDebrief.traineeName || pilotName || '').trim();
+  if (!traineeName) throw new Error('A training trainee is required.');
   const instructorName = String(trainingDebrief && trainingDebrief.instructorName || '').trim();
   const normalizedPilot = traineeName.toUpperCase();
   const trainingCode = String(trainingDebrief && trainingDebrief.trainingCode || '').trim().toUpperCase();
   const sourceTag = 'TRAINING_CHECKOUT_DEBRIEF';
-  const today = safeDateStr(new Date());
+  const today = context && context.flightDate ? context.flightDate : safeDateStr(new Date());
   const staff = _debr8TrainingStaffRecord_(ss, traineeName);
 
   const candidateChecks = Array.isArray(trainingDebrief && trainingDebrief.runwayChecks)
@@ -3671,7 +3676,7 @@ function _debr8AppendTrainingCheckouts_(ss, flightLegId, pilotName, trainingDebr
       if (String(rec.pilotName || '').trim().toUpperCase() !== normalizedPilot) return false;
       if (rec.icaos.indexOf(icao) === -1) return false;
       if (String(rec.source || '').trim().toUpperCase() !== sourceTag) return false;
-      return String(rec.notes || '').indexOf(flightLegId) >= 0;
+      return String(rec.notes || '').split('|').some(function(part) { return part.trim() === 'Flight ' + flightLegId; });
     });
     if (already) return;
 
@@ -3683,7 +3688,7 @@ function _debr8AppendTrainingCheckouts_(ss, flightLegId, pilotName, trainingDebr
     ].filter(Boolean).join(' | ');
 
     const dataMap = {
-      CHECK_ID: 'CHK_' + new Date().getTime() + '_' + icao,
+      CHECK_ID: context && context.operationId ? 'CHK_' + context.operationId + '_' + icao : 'CHK_' + new Date().getTime() + '_' + icao,
       PILOT_NAME: traineeName,
       PILOT_EMAIL: staff ? String(staff.email || '').trim().toLowerCase() : '',
       STAFF_ID: staff ? String(staff.staffId || '').trim() : '',
@@ -3696,8 +3701,8 @@ function _debr8AppendTrainingCheckouts_(ss, flightLegId, pilotName, trainingDebr
       APPROVED_BY: instructorName || traineeName,
       SOURCE: sourceTag,
       NOTES: note,
-      CREATED_AT: today,
-      UPDATED_AT: today
+      CREATED_AT: context && context.at ? context.at.toISOString() : today,
+      UPDATED_AT: context && context.at ? context.at.toISOString() : today
     };
 
     const rowOut = headers.map(function(header) {
@@ -3705,6 +3710,7 @@ function _debr8AppendTrainingCheckouts_(ss, flightLegId, pilotName, trainingDebr
       return Object.prototype.hasOwnProperty.call(dataMap, key) ? dataMap[key] : '';
     });
     checksSheet.appendRow(rowOut);
+    rows.push(rowOut);
     appended += 1;
   });
 
@@ -3755,13 +3761,14 @@ function _debr8AppendTrainingCheckouts_(ss, flightLegId, pilotName, trainingDebr
     return '';
   }
 
-  function _dutyCollectOnboardAlumnoNamesFromLoadJson_(loadJsonRaw, primaryPilotName) {
+  function _dutyCollectOnboardAlumnoNamesFromLoadJson_(loadJsonRaw, primaryPilotName, ss) {
     var names = [];
     var seen = {};
     var payload = {};
     try {
       payload = loadJsonRaw ? JSON.parse(String(loadJsonRaw)) : {};
     } catch (e) {
+      if (ss) throw new Error('Onboard duty cannot read the committed Actual_Load_JSON: ' + e.message);
       payload = {};
     }
 
@@ -3771,9 +3778,9 @@ function _debr8AppendTrainingCheckouts_(ss, flightLegId, pilotName, trainingDebr
     var primaryNorm = _dutyPilotNorm_(primaryPilotName);
     var copilotName = String(payload && (payload.copilot || payload.copilotName || (payload.crew && payload.crew.copilot)) || '').trim();
     if (copilotName) {
-      var resolvedCopilot = _resolveDutyCrewNameFromPilotsSheet_(copilotName);
+      var resolvedCopilot = _resolveBillableAlunoNameFromPilotsSheet_(copilotName, ss);
       var copilotNorm = _dutyPilotNorm_(resolvedCopilot || copilotName);
-      if (copilotNorm && copilotNorm !== primaryNorm && !seen[copilotNorm]) {
+      if (resolvedCopilot && copilotNorm && copilotNorm !== primaryNorm && !seen[copilotNorm]) {
         seen[copilotNorm] = true;
         names.push(resolvedCopilot || copilotName);
       }
@@ -3784,7 +3791,7 @@ function _debr8AppendTrainingCheckouts_(ss, flightLegId, pilotName, trainingDebr
       if (!passengerName) continue;
       if (primaryNorm && _dutyPilotNorm_(passengerName) === primaryNorm) continue;
 
-      var resolved = _resolveDutyCrewNameFromPilotsSheet_(passengerName) || _resolveBillableAlunoNameFromPilotsSheet_(passengerName);
+      var resolved = _resolveBillableAlunoNameFromPilotsSheet_(passengerName, ss);
       if (!resolved) continue;
 
       var resolvedNorm = _dutyPilotNorm_(resolved);
@@ -3796,13 +3803,16 @@ function _debr8AppendTrainingCheckouts_(ss, flightLegId, pilotName, trainingDebr
     return names;
   }
 
-  function _dutyPersistOnboardAlunoRowsFromFlight_(ss, flightRow, flightLegId) {
+  function _dutyPersistOnboardAlunoRowsFromFlight_(ss, flightRow, flightLegId, context) {
     var flightDateYmd = _dutyYmd_(flightRow && flightRow[LOG_FLIGHT_COL.DATE]);
-    if (!flightDateYmd) return [];
+    if (!flightDateYmd) {
+      if (context) throw new Error('Original flight date is required for student duty records.');
+      return [];
+    }
 
     var mainPilotName = String(flightRow && flightRow[LOG_FLIGHT_COL.PILOT] || '').trim();
     var loadJsonRaw = String(flightRow && flightRow[LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] || '').trim();
-    var onboardAlumnoNames = _dutyCollectOnboardAlumnoNamesFromLoadJson_(loadJsonRaw, mainPilotName);
+    var onboardAlumnoNames = _dutyCollectOnboardAlumnoNamesFromLoadJson_(loadJsonRaw, mainPilotName, ss);
     if (!onboardAlumnoNames.length) return [];
 
     var persistedRows = [];
@@ -3814,7 +3824,22 @@ function _debr8AppendTrainingCheckouts_(ss, flightLegId, pilotName, trainingDebr
     var fallbackDescription = 'Voo automático registrado a partir do Flight_ID ' + String(flightLegId || '').trim();
 
     onboardAlumnoNames.forEach(function(studentName) {
-      if (_dutyHasEntryForPilotDate_(ss, studentName, flightDateYmd)) return;
+      var dutySheet = getRequiredSheet_(ss, APP_SHEETS.DUTY_LOG, 'onboard duty');
+      var dutyRows = dutySheet.getDataRange().getValues();
+      var existingRow = 0;
+      var eventAt = context && context.at;
+      for (var n = 1; n < dutyRows.length; n++) {
+        if (_dutyYmd_(dutyRows[n][DUTY_LOG_COL.DATE]) !== flightDateYmd ||
+            !_dutyPilotLikelySame_(dutyRows[n][DUTY_LOG_COL.PILOT], studentName)) continue;
+        var saved = dutyRows[n][5] ? JSON.parse(dutyRows[n][5]) : {};
+        if ((saved.autoSummary && saved.autoSummary.source === 'FLIGHT_ONBOARD') ||
+            String(saved.description || '').indexOf('Voo automático registrado a partir do Flight_ID ') === 0) {
+          existingRow = n + 1;
+          var savedAt = saved.updatedAt ? new Date(saved.updatedAt) : null;
+          if (eventAt && savedAt && Number.isFinite(savedAt.getTime()) && savedAt > eventAt) eventAt = savedAt;
+        }
+        else return;
+      }
 
       var dailyFlight = _dutyDailyFlightSummary_(ss, studentName, flightDateYmd) || {};
       var flightHours = Number(dailyFlight.totalFlightHours || 0);
@@ -3825,13 +3850,14 @@ function _debr8AppendTrainingCheckouts_(ss, flightLegId, pilotName, trainingDebr
         pilotName: studentName,
         dateYmd: flightDateYmd,
         status: 'DUTY_CLOSED',
-        startTime: airborne,
-        endTime: landed,
+        startTime: dailyFlight.flights.map(function(f) { return f.airborne || ''; }).filter(Boolean).sort()[0] || airborne,
+        endTime: dailyFlight.flights.map(function(f) { return f.landed || ''; }).filter(Boolean).sort().pop() || landed,
         department: sharedDepartment,
         flightHours: Number(flightHours.toFixed(2)),
         description: fallbackDescription + (mainPilotName ? ' | Piloto: ' + mainPilotName : ''),
-        summaryText: summaryLine
-      });
+        summaryText: summaryLine,
+        autoSummary: { source: 'FLIGHT_ONBOARD', flights: dailyFlight.flights }
+      }, { ss: ss, at: eventAt, rowNumber: existingRow });
 
       persistedRows.push(result);
     });
@@ -4430,10 +4456,11 @@ function _transformSurveyForRunway_(survey, sourceIdent, targetIdent, runwayLeng
   });
 }
 
-function _ensureRunwayWalkthroughLogSchema_() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+function _ensureRunwayWalkthroughLogSchema_(spreadsheet) {
+  const ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet();
   let logSheet = ss.getSheetByName('RUNWAY_WALKTHROUGH_LOG');
   if (!logSheet) {
+    if (spreadsheet) throw new Error('Provision RUNWAY_WALKTHROUGH_LOG before synchronizing runway requests.');
     setupRunwayWalkthroughLog_();
     logSheet = ss.getSheetByName('RUNWAY_WALKTHROUGH_LOG');
   }
@@ -4614,13 +4641,16 @@ function _toolsActorEmail_(fallback) {
   return fb || 'unknown@local';
 }
 
-function _toolsAuditDiscrepancy_(userEmail, aircraftReg, discrepancyId, action, oldValue, newValue, note) {
+function _toolsAuditDiscrepancy_(userEmail, aircraftReg, discrepancyId, action, oldValue, newValue, note, context) {
   try {
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var ss = context ? context.ss : SpreadsheetApp.getActiveSpreadsheet();
     var audit = ss.getSheetByName(APP_SHEETS.AUDIT);
-    if (!audit) return;
+    if (!audit) {
+      if (context && context.suppressNotifications) throw new Error('Maintenance audit sheet is required.');
+      return;
+    }
     audit.appendRow([
-      new Date(),
+      context && context.at ? context.at : new Date(),
       String(userEmail || ''),
       String(aircraftReg || ''),
       String(action || ''),
@@ -4628,39 +4658,43 @@ function _toolsAuditDiscrepancy_(userEmail, aircraftReg, discrepancyId, action, 
       String(newValue == null ? '' : newValue),
       String((discrepancyId ? ('Discrepancy ' + discrepancyId + ' | ') : '') + (note || ''))
     ]);
-  } catch (e) {}
+  } catch (e) { if (context) throw e; }
 }
 
-function _toolsAddDebriefSquawksToAircraft_(opts) {
+function _toolsAddDebriefSquawksToAircraft_(opts, context) {
   try {
     var body = (opts && typeof opts === 'object') ? opts : {};
     var aircraftReg = String(body.aircraftReg || '').trim().toUpperCase();
-    if (!aircraftReg) return { added: 0, ids: [] };
+    if (!aircraftReg) throw new Error('Aircraft registration is required for debrief discrepancies.');
     var squawks = String(body.squawks || '')
       .split(/[\n,;]+/)
       .map(function(s) { return String(s || '').trim(); })
       .filter(Boolean);
     if (!squawks.length) return { added: 0, ids: [] };
 
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var ss = context ? context.ss : SpreadsheetApp.getActiveSpreadsheet();
     var sh = getRequiredSheet_(ss, APP_SHEETS.AIRCRAFT, '_toolsAddDebriefSquawksToAircraft_');
     var data = sh.getDataRange().getValues();
-    if (!data || data.length < 2) return { added: 0, ids: [] };
+    if (!data || data.length < 2) throw new Error('Aircraft records are required for discrepancies.');
     var headers = data[0];
     var norms = headers.map(function(h) { return _toolsNormHeader_(h); });
     var regIdx = norms.indexOf('REGISTRATION');
-    if (regIdx < 0) return { added: 0, ids: [] };
+    if (regIdx < 0) throw new Error('Aircraft registration column is required.');
     var rowIdx = _toolsFindAircraftRowByReg_(data, regIdx, aircraftReg);
-    if (rowIdx < 0) return { added: 0, ids: [] };
+    if (rowIdx < 0) throw new Error('Discrepancy aircraft was not found.');
     var openIdx = _toolsEnsureOpenSquawksColumn_(sh, headers, norms);
-    var existing = _toolsParseOpenSquawksJson_(sh.getRange(rowIdx + 1, openIdx + 1).getValue());
+    var rawSquawks = sh.getRange(rowIdx + 1, openIdx + 1).getValue();
+    if (context && context.suppressNotifications && rawSquawks && !Array.isArray(JSON.parse(rawSquawks))) {
+      throw new Error('Existing maintenance discrepancies require review.');
+    }
+    var existing = _toolsParseOpenSquawksJson_(rawSquawks);
     var existingKeys = {};
     existing.forEach(function(item) {
       var key = String(item && item.sourceFlightLegId || '') + '|' + String(item && item.description || '').trim().toUpperCase();
       if (key !== '|') existingKeys[key] = true;
     });
 
-    var nowIso = new Date().toISOString();
+    var nowIso = (context && context.at ? context.at : new Date()).toISOString();
     var reportDate = _toolsIsoDateFromAny_(body.reportDate) || _toolsIsoDateFromAny_(nowIso);
     var tach = parseFloat(body.tachAtReport || 0);
     var addedItems = [];
@@ -4668,7 +4702,7 @@ function _toolsAddDebriefSquawksToAircraft_(opts) {
       var key = String(body.sourceFlightLegId || '') + '|' + String(desc || '').trim().toUpperCase();
       if (existingKeys[key]) return;
       var item = {
-        id: _toolsNextDiscrepancyId_(),
+        id: context && context.operationId ? 'SQ_' + context.operationId + '_' + (addedItems.length + 1) : _toolsNextDiscrepancyId_(),
         aircraftReg: aircraftReg,
         description: desc,
         status: 'OPEN',
@@ -4692,7 +4726,7 @@ function _toolsAddDebriefSquawksToAircraft_(opts) {
 
     sh.getRange(rowIdx + 1, openIdx + 1).setValue(JSON.stringify(existing));
 
-    var debriefActor = _toolsActorEmail_(String(body.reportedBy || 'Pilot').trim() || 'Pilot');
+    var debriefActor = context && context.actor ? context.actor : _toolsActorEmail_(String(body.reportedBy || 'Pilot').trim() || 'Pilot');
     addedItems.forEach(function(item) {
       _toolsAuditDiscrepancy_(
         debriefActor,
@@ -4701,11 +4735,12 @@ function _toolsAddDebriefSquawksToAircraft_(opts) {
         'DISCREPANCY_CREATE',
         '',
         item.status,
-        'Source=debrief; FlightLeg=' + String(body.sourceFlightLegId || '')
+        'Source=debrief; FlightLeg=' + String(body.sourceFlightLegId || ''),
+        context
       );
     });
 
-    MailApp.sendEmail({
+    if (!(context && context.suppressNotifications)) MailApp.sendEmail({
       to: 'tecnico.mx@asasdesocorro.org.br',
       subject: '[NEW DISCREPANCY] ' + aircraftReg + ' (' + addedItems.length + ' from debrief)',
       body: [
@@ -6272,8 +6307,8 @@ function _toolsStudentUpdatePilotBalance_(ss, studentRowNumber, newBalance) {
   if (balanceIdx >= 0) sh.getRange(studentRowNumber, balanceIdx + 1).setValue(newBalance);
 }
 
-function _ensureToolsSchemaSheet_(sheetName, headers, tabColor) {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+function _ensureToolsSchemaSheet_(sheetName, headers, tabColor, spreadsheet) {
+  var ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet();
   var sh = ss.getSheetByName(sheetName);
   if (!sh) sh = ss.insertSheet(sheetName);
 
