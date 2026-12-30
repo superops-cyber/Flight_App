@@ -557,6 +557,7 @@ font-weight: bold;
 </div>
 </div>
 
+ <?!= include('FlightCrew'); ?>
  <script>
 let appData = {};
 let missionLegs = [];
@@ -1656,6 +1657,17 @@ function calculateTotals() {
  const acft = appData.aircraft ? appData.aircraft.find(a => a.reg === document.getElementById('aircraft').value) : null;
  const pilot = appData.pilots ? appData.pilots.find(p => p.name === document.getElementById('pilot').value) : null;
  const copilot = appData.pilots ? appData.pilots.find(p => p.name === document.getElementById('copilot').value) : null;
+ if (document.getElementById('pilot').value &&
+     document.getElementById('pilot').value === document.getElementById('copilot').value) {
+   document.getElementById('pilotWarning').textContent = 'PIC and copilot must be different people.';
+   return;
+ }
+ const selectedCrew = flightCrewResolve({ pilot: document.getElementById('pilot').value,
+   copilot: document.getElementById('copilot').value });
+ missionLegs.forEach(leg => {
+   leg.crew = selectedCrew;
+   leg.pax = (leg.pax || []).filter(person => !flightCrewIsName(selectedCrew, person.name));
+ });
  const squawkWarnEl = document.getElementById('aircraftSquawkWarning');
 
  if (squawkWarnEl) {
@@ -1746,7 +1758,11 @@ function calculateTotals() {
  if (userSetSeats <= 2) seatCredit += midSeatW;
 
  let totalFlight = 0, totalDist = 0, groundTime = 0, anyWeightErr = false, totalCharged = 0;
- const pilotW = (Number(pilot ? (pilot.weight || pilot.Weight_KGS) : 90) || 90) + (Number(copilot ? (copilot.weight || copilot.Weight_KGS) : 0) || 0);
+ const missingCrewWeights = selectedCrew.members.filter(member => member.plannedWeight == null);
+ if (missingCrewWeights.length) {
+   warningEl.innerHTML += '<br>CREW WEIGHT REQUIRED: ' + missingCrewWeights.map(member => member.name).join(', ');
+ }
+ const pilotW = missingCrewWeights.length ? NaN : selectedCrew.members.reduce((sum, member) => sum + member.plannedWeight, 0);
  const reserve = (Number(acft.burn) || 0) * (document.getElementById('resToggle').checked ? 1.5 : 1.0);
  const resolveAirportMtowLimit = function(airport, aircraft) {
    const map = (airport && airport.mtowByModel && typeof airport.mtowByModel === 'object') ? airport.mtowByModel : {};

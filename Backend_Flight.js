@@ -1506,8 +1506,11 @@ function _debriefUpdateAircraftTach_(ss, flightRow) {
   if (otherEnds.some(value => !Number.isFinite(value))) return { status: 'review_required', detail: 'Another aircraft flight has no reliable landing timestamp; tach retained.' };
   if (end < current) return { status: 'review_required', detail: 'Lower tach requires an explicit maintenance correction; current tach retained.' };
   const due = Number(row[cols[2]]);
-  if (row[cols[2]] === '' || !Number.isFinite(due)) throw new Error('Invalid next inspection tach.');
   sheet.getRange(i + 1, cols[1] + 1).setValue(end);
+  if (String(row[cols[2]] == null ? '' : row[cols[2]]).trim() === '' || !Number.isFinite(due)) {
+    console.warn('Aircraft tach recorded without an inspection due value:', reg);
+    return { status: 'completed', detail: 'Actual tach recorded; inspection due is unavailable. Existing inspection status retained.' };
+  }
   sheet.getRange(i + 1, cols[3] + 1).setValue(Number((due - end).toFixed(1)));
   return { status: 'completed' };
 }
@@ -2192,7 +2195,8 @@ function getToolsFlightDetailReport(payload) {
     var lessonNameValue = normText(trainingDebriefObj.lessonName || dispatchTraining.lessonName || dispatchTraining.externalLessonName || '');
     var traineeNameValue = normText(trainingDebriefObj.traineeName || dispatchTraining.student || dispatchTraining.traineeName || '');
     var instructorNameValue = normText(trainingDebriefObj.instructorName || dispatchTraining.instructor || dispatchTraining.instructorName || ((dispatchRow && dispatchPilotIdx >= 0) ? dispatchRow[dispatchPilotIdx] : ''));
-    var copilotNameValue = normText((actualLoad && (actualLoad.copilot || actualLoad.copilotName || (actualLoad.crew && actualLoad.crew.copilot))) || ((dispatchRow && dispatchCopilotIdx >= 0) ? dispatchRow[dispatchCopilotIdx] : ''));
+    var reportCrew = _flightCrewForRow_(ss, logRow);
+    var copilotNameValue = reportCrew.copilot;
     var runwayChecksList = Array.isArray(trainingDebriefObj.runwayChecks) ? trainingDebriefObj.runwayChecks : [];
     var runwayChecksPassed = runwayChecksList.filter(function(item) {
       return !!(item && (item.ok === true || String(item.ok || '').toUpperCase() === 'Y'));
@@ -2370,6 +2374,7 @@ function getToolsFlightDetailReport(payload) {
         date: dateToYmd(logDateIdx >= 0 ? logRow[logDateIdx] : ''),
         pilot: normText(logPilotIdx >= 0 ? logRow[logPilotIdx] : ''),
         copilot: copilotNameValue,
+        crew: reportCrew,
         aircraft: normText(logAircraftIdx >= 0 ? logRow[logAircraftIdx] : ''),
         from: normText(logFromIdx >= 0 ? logRow[logFromIdx] : ''),
         to: normText(logToIdx >= 0 ? logRow[logToIdx] : ''),

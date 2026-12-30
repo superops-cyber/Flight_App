@@ -940,8 +940,8 @@ function _debr8Render_(mission, leg, logData) {
           <span class="summary-val">${Math.round(leg?.distance || 0)} NM</span>
         </div>
         <div class="summary-card">
-          <span class="summary-label">Pilot</span>
-          <span class="summary-val">${mission.pilot || 'N/A'}</span>
+          <span class="summary-label">PIC / Copilot</span>
+          <span class="summary-val">${flightCrewResolve(mission).pic || 'N/A'}${flightCrewResolve(mission).copilot ? ' / ' + flightCrewResolve(mission).copilot : ''}</span>
         </div>
       </div>
     </div>

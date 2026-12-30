@@ -218,9 +218,11 @@ function _offlineSyncReconcileEffects_(ss, actor, request) {
     if (!['recordDebriefLog', 'submitRunwayApprovalRequest', 'logFuelChange'].includes(row[6])) {
       return fail('No eligible Phase 4A database effects. Historical notifications will not be sent.');
     }
-    const previous = JSON.parse(row[8]);
+    let previous = JSON.parse(row[8]);
+    const recoverStudentDuty = previous?.version === 1 && row[6] === 'recordDebriefLog' &&
+      previous.items.some(item => item.key === 'student_duty' && item.status === 'not_applicable');
     if (previous?.version === 1 && previous.items.every(item => ['completed', 'not_applicable', 'review_required'].includes(item.status)) &&
-        previous.items.every(item => item.status !== 'review_required' || item.key === 'external_notifications')) {
+        previous.items.every(item => item.status !== 'review_required' || item.key === 'external_notifications') && !recoverStudentDuty) {
       return { status: 'completed', operationId: row[0], effects: previous, duplicate: true };
     }
     const args = JSON.parse(row[9]);
@@ -260,6 +262,9 @@ function _offlineSyncReconcileEffects_(ss, actor, request) {
     const evidence = _offlineSyncDigest_([row, leg ? _offlineSyncRevision_(actor, leg) : null]);
     if (request.authorized !== true) return { status: 'verified', operationId: row[0], evidence };
     if (request.evidence !== evidence) return fail('Receipt or flight changed after verification. Verify again.');
+    if (recoverStudentDuty && _flightCrewForRow_(ss, flightRow).members.some(member => member.student)) {
+      previous = { ...previous, items: previous.items.filter(item => item.key !== 'student_duty') };
+    }
     const sync = _offlineSyncStage_(ss, leg, new Date(eventAt));
     if (flightRow) sync.debrief = { flightRow, payload: args[0] };
     const effects = _offlineSyncEffects_(sync, actor, op, previous);

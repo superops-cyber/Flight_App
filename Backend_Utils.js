@@ -1342,6 +1342,69 @@ function _dutyFlightRowCompleted_(row) {
   return !!(asText(landed) || asText(onBlocks) || asText(brakesApplied));
 }
 
+function _flightCrewResolve_(ss, load, primaryPilot, dispatchRow) {
+  var payload = typeof load === 'string' ? JSON.parse(load || '{}') : (load || {});
+  var explicit = payload.crew || (payload.wb && payload.wb.crew) || {};
+  var nameOf = function(value) { return String(value && typeof value === 'object' ? value.name || '' : value || '').trim(); };
+  var pic = nameOf(primaryPilot || explicit.pic || payload.pilot);
+  var hasCopilot = Object.prototype.hasOwnProperty.call(explicit, 'copilot') ||
+    Object.prototype.hasOwnProperty.call(payload, 'copilot') || Object.prototype.hasOwnProperty.call(payload, 'copilotName');
+  var seats = (payload.wb && payload.wb.seats) || payload.seats || {};
+  var assignedCopilot = dispatchRow ? nameOf(dispatchRow[DISPATCH_COL.COPILOT]) : '';
+  var confirmedAssignment = assignedCopilot && Object.keys(seats).some(function(key) {
+    return _dutyPilotLikelySame_(seats[key] && seats[key].passenger && seats[key].passenger.name, assignedCopilot);
+  });
+  var copilot = nameOf(explicit.copilot || payload.copilot || payload.copilotName ||
+    ((!hasCopilot || confirmedAssignment) ? assignedCopilot : ''));
+  if (pic && copilot && _dutyPilotLikelySame_(pic, copilot)) throw new Error('PIC and copilot must be different people.');
+  var sheet = getRequiredSheet_(ss, APP_SHEETS.PILOTS, 'flight crew identities');
+  var rows = sheet.getDataRange().getValues();
+  var headers = (rows[0] || []).map(_toolsNormHeader_);
+  var col = function(keys) { return keys.map(function(key) { return headers.indexOf(key); }).find(function(i) { return i >= 0; }); };
+  var nameCol = col(['PILOT_NAME', 'NAME']), emailCol = col(['PILOT_EMAIL', 'EMAIL']);
+  var typeCol = col(['PERSON_TYPE']), weightCol = col(['WEIGHT_KGS', 'WEIGHT_KG']);
+  var members = [];
+  [pic, copilot].forEach(function(name, index) {
+    if (!name) return;
+    var hits = rows.slice(1).filter(function(row) {
+      return _dutyPilotNorm_(row[nameCol]) === _dutyPilotNorm_(name) ||
+        (emailCol != null && _dutyPilotNorm_(row[emailCol]) === _dutyPilotNorm_(name));
+    });
+    if (hits.length > 1) throw new Error('Ambiguous registered crew identity: ' + name);
+    var row = hits[0] || [];
+    var weight = Number(row[weightCol]);
+    var personType = String(row[typeCol] || '').trim().toUpperCase();
+    var canonicalName = String(row[nameCol] || name).trim();
+    var occupiedKey = Object.keys(seats).find(function(key) {
+      return seats[key] && seats[key].status === 'installed' &&
+        _dutyPilotLikelySame_(seats[key].passenger && seats[key].passenger.name, canonicalName);
+    });
+    var occupant = occupiedKey ? seats[occupiedKey].passenger : null;
+    members.push({ name: canonicalName, role: index ? 'COPILOT' : 'PIC',
+      personType: personType, student: personType === 'STUDENT' || personType === 'ALUNO',
+      plannedWeight: Number.isFinite(weight) && weight > 0 ? weight : null,
+      email: String(row[emailCol] || '').trim(),
+      ...(occupant ? { seatId: occupiedKey, actualWeight: Number(occupant.actualWeight || occupant.weight),
+        weightVerified: occupant.verified === true, onboard: true } : {}) });
+  });
+  return { version: 1, pic: members[0] ? members[0].name : pic,
+    copilot: members[1] ? members[1].name : '', members: members };
+}
+
+function _flightCrewForRow_(ss, flightRow) {
+  var load = JSON.parse(String(flightRow[LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] || '{}'));
+  var sheet = ss.getSheetByName(APP_SHEETS.DISPATCH);
+  var matches = sheet ? sheet.getDataRange().getValues().slice(1).filter(function(row) {
+    if (String(row[DISPATCH_COL.FLIGHT_ID]) !== String(flightRow[LOG_FLIGHT_COL.FLIGHT_ID]) ||
+        _dutyYmd_(row[DISPATCH_COL.DATE]) !== _dutyYmd_(flightRow[LOG_FLIGHT_COL.DATE]) ||
+        String(row[DISPATCH_COL.AIRCRAFT]).trim().toUpperCase() !== String(flightRow[LOG_FLIGHT_COL.ACFT]).trim().toUpperCase() ||
+        !_dutyPilotLikelySame_(row[DISPATCH_COL.PILOT], flightRow[LOG_FLIGHT_COL.PILOT])) return false;
+    var raw = JSON.parse(String(row[DISPATCH_COL.RAW_DATA] || '{}'));
+    return !load.missionCreationId || load.missionCreationId === raw.missionCreationId;
+  }) : [];
+  return _flightCrewResolve_(ss, load, flightRow[LOG_FLIGHT_COL.PILOT], matches.length === 1 ? matches[0] : null);
+}
+
 function _dutyDailyFlightSummary_(ss, pilotName, ymd, options) {
   const summary = {
     totalFlightHours: 0,
@@ -1365,36 +1428,12 @@ function _dutyDailyFlightSummary_(ss, pilotName, ymd, options) {
       if (rowDateYmd !== ymd) continue;
       if (!_dutyFlightRowCompleted_(row)) continue;
 
-      let isMatchingFlight = false;
-
-      if (rowPilot && _dutyPilotLikelySame_(rowPilot, pilotTarget)) {
-        isMatchingFlight = true;
-      }
-
-      if (!isMatchingFlight) {
-        try {
-          const loadJsonRaw = String(row[LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] || '').trim();
-          if (loadJsonRaw) {
-            const loadJson = JSON.parse(loadJsonRaw);
-            if (loadJson && loadJson.seats && typeof loadJson.seats === 'object') {
-              for (const seatKey in loadJson.seats) {
-                const seat = loadJson.seats[seatKey];
-                if (seat && seat.passenger && seat.passenger.name) {
-                  const passengerName = String(seat.passenger.name || '').trim();
-                  if (passengerName && _dutyPilotLikelySame_(passengerName, pilotTarget)) {
-                    isMatchingFlight = true;
-                    break;
-                  }
-                }
-              }
-            }
-          }
-        } catch (e) {}
-      }
-
-      if (!isMatchingFlight) continue;
+      if (!_flightCrewForRow_(ss, row).members.some(function(member) {
+        return _dutyPilotLikelySame_(member.name, pilotTarget);
+      })) continue;
 
       const flightId = String(row[LOG_FLIGHT_COL.FLIGHT_ID] || '').trim();
+      if (summary.flights.some(function(flight) { return flight.flightId === flightId; })) continue;
       const acft = String(row[LOG_FLIGHT_COL.ACFT] || '').trim().toUpperCase();
       const from = String(row[LOG_FLIGHT_COL.FROM] || '').trim().toUpperCase();
       const to = String(row[LOG_FLIGHT_COL.TO] || '').trim().toUpperCase();
@@ -3761,7 +3800,7 @@ function _debr8AppendTrainingCheckouts_(ss, flightLegId, pilotName, trainingDebr
     return '';
   }
 
-  function _dutyCollectOnboardAlumnoNamesFromLoadJson_(loadJsonRaw, primaryPilotName, ss) {
+  function _dutyCollectOnboardAlumnoNamesFromLoadJson_(loadJsonRaw, primaryPilotName, ss, dispatchRow) {
     var names = [];
     var seen = {};
     var payload = {};
@@ -3772,35 +3811,8 @@ function _debr8AppendTrainingCheckouts_(ss, flightLegId, pilotName, trainingDebr
       payload = {};
     }
 
-    var seats = payload && payload.seats && typeof payload.seats === 'object' ? payload.seats : null;
-    if (!seats) return names;
-
-    var primaryNorm = _dutyPilotNorm_(primaryPilotName);
-    var copilotName = String(payload && (payload.copilot || payload.copilotName || (payload.crew && payload.crew.copilot)) || '').trim();
-    if (copilotName) {
-      var resolvedCopilot = _resolveBillableAlunoNameFromPilotsSheet_(copilotName, ss);
-      var copilotNorm = _dutyPilotNorm_(resolvedCopilot || copilotName);
-      if (resolvedCopilot && copilotNorm && copilotNorm !== primaryNorm && !seen[copilotNorm]) {
-        seen[copilotNorm] = true;
-        names.push(resolvedCopilot || copilotName);
-      }
-    }
-    for (var seatKey in seats) {
-      var seat = seats[seatKey];
-      var passengerName = String(seat && seat.passenger && seat.passenger.name || '').trim();
-      if (!passengerName) continue;
-      if (primaryNorm && _dutyPilotNorm_(passengerName) === primaryNorm) continue;
-
-      var resolved = _resolveBillableAlunoNameFromPilotsSheet_(passengerName, ss);
-      if (!resolved) continue;
-
-      var resolvedNorm = _dutyPilotNorm_(resolved);
-      if (!resolvedNorm || seen[resolvedNorm]) continue;
-      seen[resolvedNorm] = true;
-      names.push(resolved);
-    }
-
-    return names;
+    return _flightCrewResolve_(ss, payload, primaryPilotName, dispatchRow).members
+      .filter(function(member) { return member.student; }).map(function(member) { return member.name; });
   }
 
   function _dutyPersistOnboardAlunoRowsFromFlight_(ss, flightRow, flightLegId, context) {
@@ -3812,7 +3824,8 @@ function _debr8AppendTrainingCheckouts_(ss, flightLegId, pilotName, trainingDebr
 
     var mainPilotName = String(flightRow && flightRow[LOG_FLIGHT_COL.PILOT] || '').trim();
     var loadJsonRaw = String(flightRow && flightRow[LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] || '').trim();
-    var onboardAlumnoNames = _dutyCollectOnboardAlumnoNamesFromLoadJson_(loadJsonRaw, mainPilotName, ss);
+    var onboardAlumnoNames = _flightCrewForRow_(ss, flightRow).members
+      .filter(function(member) { return member.student; }).map(function(member) { return member.name; });
     if (!onboardAlumnoNames.length) return [];
 
     var persistedRows = [];
@@ -3856,7 +3869,7 @@ function _debr8AppendTrainingCheckouts_(ss, flightLegId, pilotName, trainingDebr
         flightHours: Number(flightHours.toFixed(2)),
         description: fallbackDescription + (mainPilotName ? ' | Piloto: ' + mainPilotName : ''),
         summaryText: summaryLine,
-        autoSummary: { source: 'FLIGHT_ONBOARD', flights: dailyFlight.flights }
+        autoSummary: { source: 'FLIGHT_ONBOARD', intervalsOnly: true, flights: dailyFlight.flights }
       }, { ss: ss, at: eventAt, rowNumber: existingRow });
 
       persistedRows.push(result);
@@ -3964,7 +3977,11 @@ function _postFlightResolveOnboardPilotEmails_(ss, report, payload, trainingDebr
 
   names.forEach(function(name) {
     var email = resolveEmailForName(name);
-    if (!email || seen[email]) return;
+    if (!email) {
+      console.warn('Post-flight crew email unavailable:', name);
+      return;
+    }
+    if (seen[email]) return;
     seen[email] = true;
     recipients.push(email);
   });
@@ -4075,6 +4092,9 @@ function _sendPostFlightReportToStudent_(ss, flightLegId, payload, trainingDebri
     var summary = (report.summary && typeof report.summary === 'object') ? report.summary : {};
     var lesson = (report.lessonPlanSummary && typeof report.lessonPlanSummary === 'object') ? report.lessonPlanSummary : {};
     var funds = (report.studentFunds && typeof report.studentFunds === 'object') ? report.studentFunds : {};
+    var missingCrewEmails = [summary.pilot, summary.copilot].filter(function(name) {
+      return name && !_postFlightResolveEmailByNames_(ss, [name], '');
+    });
 
     var recipientsMap = {};
     var addRecipient = function(email) {
@@ -4091,7 +4111,8 @@ function _sendPostFlightReportToStudent_(ss, flightLegId, payload, trainingDebri
       return {
         sent: false,
         skipped: true,
-        reason: 'no configured recipients resolved'
+        reason: 'no configured recipients resolved',
+        missingCrewEmails: missingCrewEmails
       };
     }
 
@@ -4106,6 +4127,7 @@ function _sendPostFlightReportToStudent_(ss, flightLegId, payload, trainingDebri
     return {
       sent: true,
       to: recipients,
+      missingCrewEmails: missingCrewEmails,
       subject: subject,
       link: externalLink
     };

@@ -102,6 +102,47 @@ Student auto-duty summaries aggregate all completed legs of the original date,
 while manually authored duty entries and existing lesson scores/notes are retained.
 Newer lesson results are not overwritten by older offline results.
 
+Phase 4A independent-review corrections:
+
+- Blank or unusable `NEXT_DUE_TACH` does not interrupt online or offline
+  debrief: actual tach is recorded, a warning is logged and existing inspection
+  information is retained. No due value is invented.
+- Dispatch PIC/COPILOT assignments and registered DB_Pilots identities define
+  crew on every leg, including STUDENT/ALUNO aboard ordinary missions. Crew
+  are not charged or counted again as passengers. Missing body weights are
+  explicit and prevent saving a new crew assignment; registered weights are
+  planned, not verified actual weights.
+- The shared frontend crew resolver is included by Dispatch and PilotApp.
+  Briefing persists the same crew identities in Actual_Load_JSON; W&B
+  preserves them separately from physical seats. Students default left and
+  PIC/instructors right; qualified copilots default right. Both crew seats
+  remain reserved. Swap Crew Seats changes seating and CG, never PIC authority.
+  Verify/correct crew weights using the existing W&B controls before saving.
+  Drafts preserve seat swaps across refresh/restart and fresh default downloads.
+- Gross weight already includes both crew and installed seat structure once.
+  W&B corrections rebuild occupant items and invalidate stale takeoff results.
+  Landing continues to use the existing gross-weight/fuel-burn calculation.
+- Duty and report/email resolution use explicit crew and verified matching
+  Dispatch evidence, supporting nested `wb.seats`, legacy seats, copilotName
+  and crew fields. A registered-pilot passenger is not automatically crew.
+  All completed legs contribute once; manual duty times remain untouched.
+  Automatic flight intervals are labeled separately from recorded duty time.
+- Receipt-verified, explicitly authorized reconciliation can reassess a
+  previously `not_applicable` student-duty effect. Original receipt fingerprint,
+  committed flight revision, mission identity and event timestamp checks still
+  apply; completed flights and notifications are never replayed.
+- An acknowledged debrief persistently requests an authoritative aircraft
+  refresh using the existing integrity-verified package download. Failure
+  retains the refresh obligation and reports it; authenticated reconnect can
+  retry even after the flight outbox empties. Downloads preserve active drafts,
+  maps and pending operations; no active-flight application reload is forced.
+  New preflight is blocked while an acknowledged aircraft refresh remains
+  unresolved; active-flight recovery is not blocked. Verified historical
+  aircraft-effect reconciliation requests the same refresh. An older queued
+  tach reading cannot replace a newer downloaded reading.
+  Online PIC/copilot email recipients are deduplicated with configured extras;
+  missing addresses are warned without invalidating the completed flight.
+
 After review and deployment approval:
 
 1. Review the intended diffs, run the tests below, and upload the backend to the
@@ -141,6 +182,10 @@ node --test tests\*.test.cjs
 # With a local PWA server at localhost:8000:
 python tests\sync-recovery-browser.py
 python tests\offline-workflow-browser.py
+$env:FLIGHT_CREW_SCENARIO='student'
+python tests\offline-workflow-browser.py
+Remove-Item Env:\FLIGHT_CREW_SCENARIO
+python tests\aircraft-refresh-browser.py
 python tests\enroute-recovery-browser.py
 ```
 

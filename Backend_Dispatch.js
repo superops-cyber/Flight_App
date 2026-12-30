@@ -76,6 +76,18 @@ function _saveMissionLocked_(data) {
  const ss = SpreadsheetApp.getActiveSpreadsheet();
  const dispatchSheet = getRequiredSheet_(ss, APP_SHEETS.DISPATCH, "saveMission");
  const transSheet = ss.getSheetByName(APP_SHEETS.TRANSACTIONS);
+ const assignedCrew = _flightCrewResolve_(ss, { pilot: data.pilot, copilot: data.copilot || '' }, data.pilot);
+ if (assignedCrew.members.some(function(member) { return member.plannedWeight == null; })) {
+   throw new Error('Registered body weight is required for every assigned crew member.');
+ }
+ data.pilot = assignedCrew.pic;
+ data.copilot = assignedCrew.copilot;
+ (data.legs || []).forEach(function(leg) {
+   leg.pax = (leg.pax || []).filter(function(person) {
+     return !assignedCrew.members.some(function(member) { return _dutyPilotLikelySame_(member.name, person.name); });
+   });
+   leg.crew = assignedCrew;
+ });
 
  const legs = data.legs;
  const header = {
@@ -338,6 +350,8 @@ id: mainRow[DISPATCH_COL.MISSION_ID],
 date: dateStr,
 acft: String(mainRow[DISPATCH_COL.AIRCRAFT]),
 pilot: String(mainRow[DISPATCH_COL.PILOT]),
+copilot: String(mainRow[DISPATCH_COL.COPILOT] || ''),
+crew: _flightCrewResolve_(ss, {}, mainRow[DISPATCH_COL.PILOT], mainRow),
 meta: {
  date: dateStr,
  acft: String(mainRow[DISPATCH_COL.AIRCRAFT]),
@@ -805,6 +819,7 @@ const result = Object.values(missions).map(m => {
     date: m.date,
     acft: m.acft,
     pilot: m.pilot,
+    copilot: m.copilot || '',
     status: effectiveStatus,
     flightDescription: String(m.flightDescription || '').trim(),
     communicationRequests: Array.isArray(m.communicationRequests) ? m.communicationRequests : [],
@@ -1228,6 +1243,8 @@ const missionData = {
   acft: aircraftReg,
   aircraftType: resolvedAircraftType,
   pilot: resolvedPilot,
+  copilot: resolvedCopilot,
+  crew: _flightCrewResolve_(ss, { pilot: resolvedPilot, copilot: resolvedCopilot }, resolvedPilot),
   status: mainRow[DISPATCH_COL.STATUS] ? mainRow[DISPATCH_COL.STATUS].toString().toUpperCase() : "PENDING",
   meta: {
     date: dateStr,
@@ -1424,13 +1441,21 @@ function _saveMissionToLog_(payload, sync) {
   if (sync) {
     const load = JSON.parse(payload.actualLoadJSON || '{}');
     const previous = JSON.parse(existing[LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] || '{}');
-    ['pilot', 'copilot', 'tanks', 'tankKeys', 'activeMain', 'ambosEnabled', 'fuelTotal', 'oil', 'legs', 'savedAt']
+    ['pilot', 'copilot', 'crew', 'tanks', 'tankKeys', 'activeMain', 'ambosEnabled', 'fuelTotal', 'oil', 'legs', 'savedAt']
       .forEach(key => { if (Object.hasOwn(load, key)) previous[key] = load[key]; });
     existing[LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] = JSON.stringify(previous);
     [LOG_FLIGHT_COL.DATE, LOG_FLIGHT_COL.PILOT, LOG_FLIGHT_COL.ACFT, LOG_FLIGHT_COL.FROM,
       LOG_FLIGHT_COL.TO, LOG_FLIGHT_COL.DIST].forEach(col => { existing[col] = data[targetRow - 1][col]; });
   } else {
-    setIfProvided(LOG_FLIGHT_COL.ACTUAL_LOAD_JSON, payload.actualLoadJSON);
+    if (payload.actualLoadJSON) {
+      const load = JSON.parse(payload.actualLoadJSON);
+      if (load.crew) {
+        const previous = JSON.parse(existing[LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] || '{}');
+        existing[LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] = JSON.stringify({ ...previous, ...load });
+      } else {
+        setIfProvided(LOG_FLIGHT_COL.ACTUAL_LOAD_JSON, payload.actualLoadJSON);
+      }
+    }
   }
 
   logSheet.getRange(targetRow, 1, 1, existing.length).setValues([existing]);
@@ -1620,10 +1645,16 @@ function getFlightFollowMissionsForAcft(reg) {
     }) || legs[0] || {};
 
     var pax = Array.isArray(leg.pax) ? leg.pax : [];
+    var manifestCrew = _flightCrewResolve_(ss, {}, row[DISPATCH_COL.PILOT], row);
+    var manifestSeen = {};
     var paxFiltered = pax.filter(function(p) {
-      return p && String(p.name || '').toUpperCase() !== 'FREIGHT';
+      var key = String(p && p.name || '').trim().toUpperCase();
+      if (!key || key === 'FREIGHT' || manifestSeen[key] ||
+          manifestCrew.members.some(function(member) { return _dutyPilotLikelySame_(member.name, p.name); })) return false;
+      manifestSeen[key] = true;
+      return true;
     });
-    var pobCount = 1 + (String(row[DISPATCH_COL.COPILOT] || '').trim() ? 1 : 0) + paxFiltered.length;
+    var pobCount = manifestCrew.members.length + paxFiltered.length;
 
     // Flight plan
     var planId      = String(leg.planId || leg.planDI || raw.planId || '').trim().toUpperCase();

@@ -91,7 +91,8 @@ const mnafIdx = pilots.headers.indexOf("MNAF_VALIDITY");
 
 const pilotList = pilots.vals.map(r => ({
    name: r[pilotNameIdx],
-   weight: pilotWeightIdx !== -1 ? parseFloat(r[pilotWeightIdx]) || 90 : 90,
+   weight: pilotWeightIdx !== -1 && parseFloat(r[pilotWeightIdx]) > 0 ? parseFloat(r[pilotWeightIdx]) : null,
+   personType: String(r[pilots.headers.indexOf('PERSON_TYPE')] || '').trim().toUpperCase(),
    Medical_Expiry: medicalIdx !== -1 ? safeDateStr(r[medicalIdx]) : "",
    MNTE_Validity: mnteIdx !== -1 ? safeDateStr(r[mnteIdx]) : "",
    MNAF_Validity: mnafIdx !== -1 ? safeDateStr(r[mnafIdx]) : ""

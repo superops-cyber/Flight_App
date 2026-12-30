@@ -395,6 +395,8 @@ console.log('Matching staff active status: ' +
               && _offlinePackageFinite_(wb.fuelArm) && _offlinePackageEnvelopeValid_(wb.envelopeData), 'Incomplete W&B payload: ' + fid);
             check(wb.seatAssignments && wb.seatAssignments.pilot
               && _offlinePackagePositive_(wb.seatAssignments.pilot.occupiedWeight), 'Missing W&B pilot weight: ' + fid);
+            check(wb.crew && wb.crew.members.every(function(member) { return _offlinePackagePositive_(member.plannedWeight); }),
+              'Missing registered crew body weight: ' + fid);
             var configuration = { airframeData: wb.airframeData, fuelArm: wb.fuelArm, cargoAreas: wb.cargoAreas };
             var configurationKey = JSON.stringify(configuration);
             if (!wbConfigurations[configurationKey]) {
@@ -483,7 +485,7 @@ console.log('Matching staff active status: ' +
         var status = flown === mission.legs.length ? 'COMPLETE' : (started ? 'IN-FLIGHT' : 'APPROVED');
         mission.status = status;
         entry.summary = {
-          id: id, date: mission.date, acft: reg, pilot: mission.pilot, status: status,
+          id: id, date: mission.date, acft: reg, pilot: mission.pilot, copilot: mission.copilot || mission.meta.copilot || '', status: status,
           from: mission.legs[0] && mission.legs[0].from,
           to: mission.legs.length && mission.legs[mission.legs.length - 1].to,
           route: mission.legs.map(function(leg) { return leg.route; }).join(' / '),

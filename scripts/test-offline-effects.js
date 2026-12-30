@@ -115,6 +115,7 @@ function fixture() {
     vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), context, { filename: file });
   }
   context.invalidateScheduledMissionsCache_ = noop;
+  const sendPostFlight = context._sendPostFlightReportToStudent_;
   context._sendPostFlightReportToStudent_ = () => { notifications.push('post-flight'); return { sent: true }; };
   const app = vm.runInContext('({APP_SHEETS, LOG_FLIGHT_COL, DISPATCH_COL, FUEL_CACHE_COL})', context);
   function add(name, rows, id = Object.keys(tables).length + 1) { tables[name] = { id, rows: clone(rows), maxRows: 1000, maxColumns: 26 }; }
@@ -128,8 +129,8 @@ function fixture() {
     'FLIGHT_TIME', 'TYPE', 'RAW_DATA', 'NOTES', 'STATUS'],
   ...[A, B].map(id => [id, missionId, '2026-12-20', 'PT-TEST', 'Test Pilot', '', '', '', '',
     JSON.stringify({ missionCreationId: creation }), '', 'APPROVED'])]);
-  add('DB_Pilots', [['PILOT_NAME', 'PILOT_EMAIL', 'ACTIVE', 'PERSON_TYPE'],
-    ['Test Pilot', 'pilot@example.test', true, 'PILOT'], ['Test Student', 'student@example.test', true, 'STUDENT']]);
+  add('DB_Pilots', [['PILOT_NAME', 'PILOT_EMAIL', 'ACTIVE', 'PERSON_TYPE', 'WEIGHT_KGS'],
+    ['Test Pilot', 'pilot@example.test', true, 'PILOT', 82], ['Test Student', 'student@example.test', true, 'STUDENT', 68]]);
   add('OFFLINE_SYNC_REVIEW', [vm.runInContext('OFFLINE_SYNC_HEADERS', context)]);
   add('DB_Aircraft', [['REGISTRATION', 'CURRENT_TACH', 'NEXT_DUE_TACH', 'HOURS_TO_INSPECTION', 'OPEN_SQUAWKS'],
     ['PT-TEST', 410, 500, 90, '[]']]);
@@ -146,7 +147,7 @@ function fixture() {
   const actor = { email: 'pilot@example.test', staffName: 'Test Pilot' };
   const brief = id => ({ flightLegId: id, date: '2026-12-20', pilot: 'Test Pilot', acft: 'PT-TEST',
     from: 'SBTEST', to: 'SBEND', startTach: 410, fuelTotal: 118,
-    actualLoadJSON: JSON.stringify({ seats: { seat2: { passenger: { name: 'Test Student' } } } }) });
+    actualLoadJSON: JSON.stringify({ copilot: 'Test Student', seats: { seat2: { passenger: { name: 'Test Student' } } } }) });
   const debrief = (id = A) => ({ flightLegId: id, missionId, endTach: '411', fuelEnd: 78, fuelUsed: 40,
     brakesRelease: '12:00', airborne: '12:05', landed: '12:55', brakesApplied: '13:00', numLdgs: 1,
     squawks: 'Latch stiff', trainingDebrief: { traineeName: 'Test Student', instructorName: 'Test Pilot',
@@ -167,7 +168,7 @@ function fixture() {
     if (!authorized || verified.status !== 'verified') return verified;
     return context._offlineSyncReconcileEffects_(ss, actor, { operationId: id, authorized: true, evidence: verified.evidence });
   }
-  return { context, ss, actor, app, notifications, opened, properties, brief, debrief, operation, apply, activate, reconcile,
+  return { context, ss, actor, app, notifications, opened, properties, brief, debrief, operation, apply, activate, reconcile, add, sendPostFlight,
     table: name => tables[name]?.rows, snapshot: () => clone(tables),
     capacity(name, rows, cols) { tables[name].maxRows = rows; tables[name].maxColumns = cols; },
     failNext: when => { fail = when; }, remove: name => { delete tables[name]; },
@@ -220,6 +221,215 @@ test('complete online and offline debrief use shared database effects, preserve 
     'DB_Checks', 'DB_Flight_Lesson_Evals']) {
     assert.deepEqual(normalize(offline, name), normalize(online, name), name + ' online/offline parity');
   }
+});
+
+test('blank inspection due records actual tach and continues all legitimate online/offline effects', () => {
+  for (const online of [false, true]) {
+    const s = fixture();
+    s.table('DB_Aircraft')[1][2] = '';
+    s.activate();
+    const result = online ? s.online(() => s.context.recordDebriefLog(s.debrief())) :
+      s.apply(s.operation('recordDebriefLog', [s.debrief()]));
+    if (!online) {
+      assert.equal(result.status, 'persisted', result.error);
+      assert.equal(result.effects.items.find(item => item.key === 'aircraft_tach').status, 'completed');
+    }
+    assert.equal(s.table('DB_Aircraft')[1][1], 411);
+    assert.equal(s.table('DB_Aircraft')[1][2], '');
+    assert.equal(s.table('DB_Aircraft')[1][3], 90, 'Existing inspection information retained, not fabricated');
+    assert.equal(s.table('LOG_Audit').length, 2);
+    assert.equal(s.table('LOG_Duty').length, 2);
+    assert.ok(s.table('DB_Checks').length > 1);
+  }
+});
+
+function crewWBFixture(copilot = 'Test Student', personType = 'STUDENT', training = false) {
+  const s = fixture();
+  s.table('DB_Pilots')[2][3] = personType;
+  s.add('DB_Aircraft', [['REGISTRATION', 'AIRCRAFT_TYPE', 'EMPTY_WEIGHT', 'EMPTY_ARM', 'MTOW',
+    'PILOT_SEAT_KGS', 'MID_SEAT_KGS', 'AFT_SEAT_KGS', 'CURRENT_TACH', 'NEXT_DUE_TACH', 'HOURS_TO_INSPECTION', 'OPEN_SQUAWKS'],
+    ['PT-TEST', 'TEST206', 1000, 47, 1800, 13, 11, 10, 410, 500, 90, '[]']]);
+  s.add('REF_Airframes', [['AIRCRAFT_TYPE', 'STATION_NAME', 'ARM'],
+    ['TEST206', 'PILOT', 36], ['TEST206', 'COPILOT', 38], ['TEST206', 'MID', 60], ['TEST206', 'AFT', 75]]);
+  s.add('REF_Envelopes', [['AIRCRAFT_TYPE', 'POINT_SEQUENCE', 'CG_ARM_X', 'WEIGHT_Y'],
+    ['TEST206', 1, 30, 1000], ['TEST206', 2, 60, 1000], ['TEST206', 3, 60, 1800], ['TEST206', 4, 30, 1800]]);
+  const pax = ['Passenger One', 'Passenger Two', 'Passenger Three'].map(name => ({ name, weight: 60 }));
+  for (const row of s.table('DB_Dispatch').slice(1)) {
+    row[s.app.DISPATCH_COL.COPILOT] = copilot;
+    row[s.app.DISPATCH_COL.TYPE] = training ? 'Training' : 'Charter';
+    row[s.app.DISPATCH_COL.RAW_DATA] = JSON.stringify({ missionCreationId: creation, legs: [{
+      flightLegId: row[0], pax: [...pax, ...(copilot ? [{ name: copilot, weight: 68 }] : [])],
+      ...(training ? { training: { student: copilot } } : {})
+    }] });
+  }
+  return s;
+}
+
+test('solo, qualified copilot and ordinary/training student use explicit crew seats on every leg', () => {
+  for (const [copilot, type, training] of [['', 'PILOT', false], ['Test Student', 'PILOT', false],
+    ['Test Student', 'STUDENT', false], ['Test Student', 'ALUNO', true]]) {
+    const s = crewWBFixture(copilot, type, training);
+    for (const id of [A, B]) {
+      const wb = s.context._initializeWBFromSpreadsheet_(s.ss, id);
+      assert.equal(wb.crew.pic, 'Test Pilot');
+      assert.equal(wb.crew.copilot, copilot);
+      const student = copilot && ['STUDENT', 'ALUNO'].includes(type);
+      assert.equal(wb.seats['Pilot Seat'].passenger.name, student ? copilot : 'Test Pilot');
+      if (copilot) {
+        assert.equal(wb.seats['Copilot Seat'].passenger.name, student ? 'Test Pilot' : copilot);
+        assert.equal(wb.seats['Copilot Seat'].locked, true);
+        assert.equal(wb.seats['Copilot Seat'].arm, 38);
+      }
+      const persons = Object.values(wb.seats).filter(seat => seat.passenger);
+      assert.equal(persons.length, 3 + (copilot ? 2 : 1));
+      assert.equal(new Set(persons.map(seat => seat.passenger.name)).size, persons.length);
+      assert.equal(persons.reduce((sum, seat) => sum + seat.occupiedWeight, 0), 180 + 82 + (copilot ? 68 : 0));
+      assert.ok(wb.crew.members.every(member => member.plannedWeight > 0));
+    }
+  }
+});
+
+test('missing crew weight is surfaced and never marked as verified actual weight', () => {
+  const s = crewWBFixture();
+  s.table('DB_Pilots')[2][4] = '';
+  const wb = s.context._initializeWBFromSpreadsheet_(s.ss, A);
+  assert.equal(wb.crew.members[1].plannedWeight, null);
+  assert.ok(wb.crewWeightErrors.some(message => message.includes('Test Student')));
+  assert.equal(wb.seats['Pilot Seat'].passenger.verified, false);
+  assert.throws(() => s.context._flightCrewResolve_(s.ss, { copilot: 'Test Pilot' }, 'Test Pilot'), /different people/);
+  const payload = { date: '2026-12-20', acft: 'PT-TEST', pilot: 'Test Pilot', copilot: 'Test Student',
+    legs: [{ flightLegId: A, from: 'SBTEST', to: 'SBEND', time: 1 }] };
+  const before = s.snapshot();
+  assert.throws(() => s.online(() => s.context._saveMissionLocked_(payload)), /body weight is required/);
+  assert.throws(() => s.online(() => s.context._saveMissionLocked_({ ...payload, copilot: 'Test Pilot' })), /different people/);
+  assert.deepEqual(s.snapshot(), before);
+});
+
+test('saved manual crew seating survives server initialization and offline duplicate replay without changing PIC', () => {
+  const s = crewWBFixture();
+  s.activate();
+  const wb = s.context._initializeWBFromSpreadsheet_(s.ss, A);
+  [wb.seats['Pilot Seat'].passenger, wb.seats['Copilot Seat'].passenger] =
+    [wb.seats['Copilot Seat'].passenger, wb.seats['Pilot Seat'].passenger];
+  Object.values(wb.seats).forEach(seat => {
+    if (seat.passenger) { seat.passenger.actualWeight = seat.passenger.weight; seat.passenger.verified = true; }
+  });
+  wb.savedAt = at;
+  const op = s.operation('saveWBToLog', [A, wb]);
+  assert.equal(s.apply(op).status, 'persisted');
+  const before = clone(s.table('LOG_Flights'));
+  assert.equal(s.apply(op).duplicate, true);
+  assert.deepEqual(s.table('LOG_Flights'), before);
+  const restored = s.context._initializeWBFromSpreadsheet_(s.ss, A);
+  assert.equal(restored.seats['Pilot Seat'].passenger.name, 'Test Pilot');
+  assert.equal(restored.seats['Copilot Seat'].passenger.name, 'Test Student');
+  assert.equal(restored.crew.pic, 'Test Pilot');
+  assert.equal(restored.seats['Copilot Seat'].locked, true);
+  assert.equal(restored.savedAt, at);
+  assert.throws(() => s.online(() => s.context.saveWBToLog(A, { ...wb, pilot: 'Test Student' })), /cannot change.*PIC/);
+  assert.deepEqual(s.table('LOG_Flights'), before);
+});
+
+test('historical nested/legacy seats and explicit crew fields resolve only assigned or explicit crew', () => {
+  for (const load of [
+    { copilot: 'Test Student', wb: { seats: { left: { passenger: { name: 'Test Student' } } } } },
+    { copilotName: 'Test Student', seats: { right: { passenger: { name: 'Test Student' } } } },
+    { crew: { pic: 'Test Pilot', copilot: 'Test Student' } },
+    { copilot: '', wb: { seats: { left: { passenger: { name: 'Test Student' } } } } }
+  ]) {
+    const s = crewWBFixture();
+    s.activate();
+    s.table('LOG_Flights')[1][s.app.LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] = JSON.stringify(load);
+    assert.equal(s.context._flightCrewForRow_(s.ss, s.table('LOG_Flights')[1]).copilot, 'Test Student');
+  }
+  const s = crewWBFixture('');
+  s.activate();
+  s.table('LOG_Flights')[1][s.app.LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] = JSON.stringify({
+    wb: { seats: { mid: { passenger: { name: 'Test Student' } } } }
+  });
+  assert.equal(s.context._flightCrewForRow_(s.ss, s.table('LOG_Flights')[1]).members.length, 1);
+  assert.deepEqual(Array.from(s.context._dutyCollectOnboardAlumnoNamesFromLoadJson_(
+    JSON.stringify({ wb: { seats: { mid: { passenger: { name: 'Test Student' } } } } }), 'Test Pilot', s.ss)), []);
+});
+
+test('ordinary student crew accrue original-day flight hours without training effects or passenger charges', () => {
+  const s = crewWBFixture();
+  s.activate(A); s.activate(B);
+  for (const id of [A, B]) {
+    const result = s.apply(s.operation('recordDebriefLog', [{ ...s.debrief(id), trainingDebrief: null }], id));
+    assert.equal(result.status, 'persisted', result.error);
+    assert.equal(result.effects.items.find(item => item.key === 'student_duty').status, 'completed');
+    assert.equal(result.effects.items.find(item => item.key === 'training_evaluation').status, 'not_applicable');
+  }
+  assert.equal(s.table('LOG_Duty').length, 2);
+  const duty = JSON.parse(s.table('LOG_Duty')[1][5]);
+  assert.equal(duty.flightHours, 2);
+  assert.equal(duty.autoSummary.intervalsOnly, true);
+  assert.equal(s.table('DB_Flight_Lesson_Evals'), undefined);
+  assert.equal(s.table('LOG_Duty')[1][0], '2026-12-20');
+});
+
+test('supervisor flight-only duty reports include both qualified crew, not registered-pilot passengers', () => {
+  const s = crewWBFixture('Test Student', 'PILOT');
+  s.activate();
+  assert.equal(s.apply(s.operation('recordDebriefLog', [{ ...s.debrief(), trainingDebrief: null }])).status, 'persisted');
+  s.context._toolsDutyContext_ = () => ({ canManageAll: true });
+  s.context._toolsDutyCanViewAllLogs_ = () => true;
+  const result = s.online(() => s.context.getToolsDutyLogs({ fromYmd: '2026-12-20', toYmd: '2026-12-20' }));
+  assert.equal(result.success, true, result.error);
+  assert.deepEqual(Array.from(result.rows, row => row.pilotName).sort(), ['Test Pilot', 'Test Student']);
+  assert.ok(result.rows.every(row => row.derivedFlightHours === 1 && row.startTime === ''));
+});
+
+test('receipt-verified reconciliation can recover incorrectly not-applicable student duty without flight replay', () => {
+  const s = fixture();
+  s.activate();
+  const op = s.operation('recordDebriefLog', [s.debrief()]);
+  const persistDuty = s.context._dutyPersistOnboardAlunoRowsFromFlight_;
+  s.context._dutyPersistOnboardAlunoRowsFromFlight_ = () => [];
+  assert.equal(s.apply(op).status, 'persisted');
+  s.context._dutyPersistOnboardAlunoRowsFromFlight_ = persistDuty;
+  const before = clone(s.table('LOG_Flights')), receipt = clone(s.table('OFFLINE_SYNC_REVIEW').find(row => row[0] === op.id));
+  const result = s.reconcile(op.id);
+  assert.equal(result.status, 'completed', result.error);
+  assert.equal(result.effects.items.find(item => item.key === 'student_duty').status, 'completed');
+  assert.deepEqual(s.table('LOG_Flights'), before);
+  assert.equal(s.table('OFFLINE_SYNC_REVIEW').find(row => row[0] === op.id)[3], receipt[3]);
+  assert.equal(s.table('LOG_Duty').length, 2);
+  assert.equal(s.reconcile(op.id).status, 'completed');
+  assert.equal(s.table('LOG_Duty').length, 2);
+});
+
+test('mocked online debrief email resolves both assigned crew independently of seats and preserves additional recipients', () => {
+  const s = fixture();
+  s.context.getToolsFlightDetailReport = () => ({ success: true, flightId: A,
+    summary: { pilot: 'Test Pilot', copilot: 'Test Student' }, wb: { seats: { left: 'Test Student', right: 'Test Pilot' } } });
+  s.context.ScriptApp = { getService: () => ({ getUrl: () => 'https://example.test/flight' }) };
+  s.context._toolsDutyReadConfigMap_ = () => ({ POSTFLIGHT_EMAIL_EXTRA_RECIPIENTS: 'extra@example.test,pilot@example.test' });
+  const result = s.sendPostFlight(s.ss, A, {}, null);
+  assert.equal(result.sent, true, JSON.stringify(result));
+  assert.equal(s.notifications.length, 1);
+  assert.deepEqual(s.notifications[0][0].to.split(',').map(value => value.trim()).sort(),
+    ['extra@example.test', 'pilot@example.test', 'student@example.test']);
+  s.table('DB_Pilots')[2][1] = '';
+  const missing = s.sendPostFlight(s.ss, A, {}, null);
+  assert.equal(missing.sent, true);
+  assert.deepEqual(Array.from(missing.missingCrewEmails), ['Test Student']);
+});
+
+test('original flight-detail report identifies both crew and retains actual W&B seating on ordinary missions', () => {
+  const s = crewWBFixture();
+  s.activate();
+  const wb = s.context._initializeWBFromSpreadsheet_(s.ss, A);
+  const row = s.table('LOG_Flights')[1];
+  row[s.app.LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] = JSON.stringify({ pilot: 'Test Pilot', copilot: 'Test Student', wb });
+  s.context.ScriptApp = { getService: () => ({ getUrl: () => 'https://example.test/flight' }) };
+  const report = s.online(() => s.context.getToolsFlightDetailReport({ flightId: A }));
+  assert.equal(report.success, true, report.error);
+  assert.equal(report.summary.pilot, 'Test Pilot');
+  assert.equal(report.summary.copilot, 'Test Student');
+  assert.equal(report.summary.crew.members.length, 2);
+  assert.equal(report.passengers.wbManifest.find(person => person.seat === 'Pilot Seat').name, 'Test Student');
 });
 
 test('multiple legs and out-of-order synchronization retain newer tach and aggregate one student duty summary', () => {

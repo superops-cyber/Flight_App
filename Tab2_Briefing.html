@@ -1513,8 +1513,9 @@ window.setupBriefing = function(mission) {
   const totalDuty = mission.time || (1.0 + totalFlight + totalGround + 0.75);
   const launchFuel = Math.round(mission.legs[0]?.takeoffFuel || 0);
 
-  const pilot = mission.pilot || '';
-  const copilot = mission.meta?.copilot || '';
+  const crew = flightCrewResolve(mission);
+  const pilot = crew.pic;
+  const copilot = crew.copilot;
   const missionDate = mission.date || '';
 
   const acftConfig = appData.aircraft?.find(a => String(a?.reg || '').trim().toUpperCase() === String(mission.acft || '').trim().toUpperCase());
@@ -1529,7 +1530,7 @@ window.setupBriefing = function(mission) {
         <div style="font-size:0.62rem; color:#d6e5ff; margin-top:2px;">Tab2 Build: v180</div>
       </div>
 
-      <div class="brief-info">Date: ${missionDate} | Pilot: ${pilot || '—'} | Copilot: ${copilot || '—'}</div>
+      <div class="brief-info">Date: ${missionDate} | PIC: ${pilot || '—'} | ${crew.members[1]?.student ? 'Student (copilot)' : 'Copilot'}: ${copilot || '—'}</div>
 
       <div class="stats-row">
         <div class="stat-card"><span class="stat-val">${totalDuty.toFixed(1)} hr</span><span class="stat-label">Total Duty</span></div>
@@ -1703,11 +1704,12 @@ window.submitBriefingLog = async function(missionId, opts) {
 
     const fuelTotal = Object.values(tanks).reduce((s, v) => s + (parseFloat(v) || 0), 0) || 0;
 
+    const crew = flightCrewResolve(window.currentBriefingMission);
     const payload = {
       flightLegId: firstLegFlightId,  // active leg's flight ID (e.g., ADS26-001-02)
       date: (window.currentBriefingMission && window.currentBriefingMission.date) || new Date().toISOString().split('T')[0],
       pilot: (window.currentBriefingMission && window.currentBriefingMission.pilot) || '',
-      copilot: (window.currentBriefingMission && window.currentBriefingMission.copilot) || '',
+      copilot: crew.copilot,
       acft: (window.currentBriefingMission && window.currentBriefingMission.acft) || '',
       from: activeLeg_ ? (activeLeg_.from || '') : '',
       to: activeLeg_ ? (activeLeg_.to || '') : '',
@@ -1717,7 +1719,7 @@ window.submitBriefingLog = async function(missionId, opts) {
       activeMain: activeMain,
       oil: oilValue,
       volts: volts,
-      actualLoadJSON: JSON.stringify({ pilot: (window.currentBriefingMission && window.currentBriefingMission.pilot) || '', copilot: (window.currentBriefingMission && window.currentBriefingMission.copilot) || '', tanks: tanks, tankKeys: Object.keys(tanks), activeMain: activeMain, ambosEnabled: !!window.briefAircraftSupportsAmbos_, fuelTotal: fuelTotal, oil: oilValue, legs: legsData, savedAt: new Date().toISOString() }),
+      actualLoadJSON: JSON.stringify({ pilot: crew.pic, copilot: crew.copilot, crew: crew, tanks: tanks, tankKeys: Object.keys(tanks), activeMain: activeMain, ambosEnabled: !!window.briefAircraftSupportsAmbos_, fuelTotal: fuelTotal, oil: oilValue, legs: legsData, savedAt: new Date().toISOString() }),
       savedAt: new Date().toISOString(),
       userAgent: navigator.userAgent
     };
@@ -1794,8 +1796,6 @@ window.tab2LoadAircraftThenAdvance = function() {
 };
 
 </script>
-
-
 
 
 

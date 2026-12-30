@@ -605,10 +605,8 @@
     const flightId = (activeLeg && (activeLeg.flightLegId || activeLeg.flight_id || activeLeg.id)) || mission.id || 'N/A';
     const route = _releaseFlightRoute(activeLeg);
     const flightPlan = _releaseResolveFlightPlan_(mission, activeLeg);
-    const pax = Array.isArray(activeLeg.pax)
-      ? activeLeg.pax.filter(p => String(p.name || '').toUpperCase() !== 'FREIGHT')
-      : [];
-    const pob = 1 + (mission && mission.meta && mission.meta.copilot ? 1 : 0) + pax.length;
+    const pax = flightCrewPassengers(mission, activeLeg);
+    const pob = flightCrewPOB(mission, activeLeg);
     const manifestLines = pax.length
       ? pax.map((p, idx) => `${idx + 1}. ${p.name || 'Unknown'} • ${p.phone || 'No phone'}`).join('\n')
       : 'No passengers listed';
@@ -625,6 +623,7 @@
       `Flight ID: ${flightId}`,
       `Aircraft: ${mission && mission.acft || 'N/A'}`,
       `PIC: ${mission && mission.pilot || 'N/A'}`,
+      `Copilot: ${flightCrewResolve(mission).copilot || 'None'}`,
       `Route: ${route}`,
       `Nível planejado: ${plannedFlightLevel || 'N/D'}`,
       `Flight Plan: ${flightPlan.full}`,
@@ -1075,4 +1074,3 @@
     window.addEventListener('offline', _releaseRefreshDispatchUI_);
   }
 </script>
-

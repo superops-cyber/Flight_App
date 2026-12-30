@@ -11,6 +11,7 @@
   <?!= include('Styles'); ?>
 </head>
 <body>
+  <?!= include('FlightCrew'); ?>
 
   <div id="app-config" data-web-app-url="<?!= String(typeof webAppUrl === 'string' ? webAppUrl : '').replace(/&/g, '&amp;').replace(/"/g, '&quot;') ?>" style="display:none;"></div>
 
@@ -763,7 +764,7 @@
       sub.textContent = String(ctx.code || '') + ' • ' + String(ctx.title || 'Plano de Aula');
       content.innerHTML = ''
         + '<div style="font-size:0.8rem; line-height:1.6; color:#37474f; margin-bottom:10px;">'
-        + '<b>Data:</b> ' + String(meta.date || mission.date || '') + ' &nbsp; <b>Matrícula:</b> ' + String(meta.acft || mission.acft || '') + ' &nbsp; <b>Piloto:</b> ' + String(meta.pilot || mission.pilot || '') + ' &nbsp; <b>Instrutor:</b> ' + String(meta.copilot || '')
+        + '<b>Data:</b> ' + String(meta.date || mission.date || '') + ' &nbsp; <b>Matrícula:</b> ' + String(meta.acft || mission.acft || '') + ' &nbsp; <b>PIC:</b> ' + flightCrewResolve(mission).pic + ' &nbsp; <b>Copilot:</b> ' + flightCrewResolve(mission).copilot
         + '<br><b>Rota:</b> ' + String(firstLeg.route || (ctx.stops || []).map(function(s){ return s.location; }).join(' -> '))
         + (ctx.externalLessonName ? ('<br><b>Ref. Externa:</b> ' + String(ctx.externalLessonName)) : '')
         + (ctx.routeCheckPrompt ? ('<br><b>Rota Check:</b> ' + String(ctx.routeCheckPrompt)) : '')
@@ -4558,7 +4559,7 @@
               <span class="m-acft">${m.acft}</span>
               <span class="m-route">${routeLabel}</span>
               <span class="m-status ${statusClass}">${statusText}</span>
-              <span class="m-pilot">${m.pilot ? m.pilot.split(' ')[0] : 'N/A'}</span>
+              <span class="m-pilot">PIC: ${flightCrewResolve(m).pic || 'N/A'}${flightCrewResolve(m).copilot ? ' | Copilot: ' + flightCrewResolve(m).copilot : ''}</span>
             </div>
           `;
         }).join('');
