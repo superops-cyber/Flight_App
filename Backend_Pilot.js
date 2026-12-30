@@ -364,7 +364,8 @@ function getToolsDutyLogs(payload) {
         summaryText: String(parsed.summaryText || summaryText || '').trim(),
         updatedAt: String(parsed.updatedAt || '').trim(),
         flightSummary: String(dailyFlight.summaryLine || '').trim(),
-        flights: Array.isArray(dailyFlight.flights) ? dailyFlight.flights : []
+        flights: Array.isArray(dailyFlight.flights) ? dailyFlight.flights : [],
+        crewReviewIssues: dailyFlight.reviewIssues || []
       });
     }
 
@@ -381,13 +382,13 @@ function getToolsDutyLogs(payload) {
           if (fromYmd && flightDateYmd < fromYmd) continue;
           if (toYmd && flightDateYmd > toYmd) continue;
 
-          for (var crewMember of _flightCrewForRow_(ss, flightRow).members) {
+          for (var crewMember of _flightCrewForRow_(ss, flightRow, true).members) {
           var matchingCrewName = crewMember.name;
           var matchingCrewUpper = _dutyPilotNorm_(matchingCrewName);
           if (!canViewAllLogs && !_toolsDutyCanAccessPilot_(ctx, matchingCrewName)) continue;
           
           if (!matchingCrewName || !matchingCrewUpper) continue;
-          if (pilotFilter && !_dutyPilotLikelySame_(matchingCrewName, pilotFilter)) continue;
+          if (pilotFilter && !_flightCrewSame_(matchingCrewName, pilotFilter)) continue;
 
           var flightDayKey = matchingCrewUpper + '|' + flightDateYmd;
           if (dutyDayByPilotDate[flightDayKey]) continue;
@@ -419,7 +420,8 @@ function getToolsDutyLogs(payload) {
             summaryText: String(dailyFlightSynthetic.summaryLine || '').trim(),
             updatedAt: '',
             flightSummary: String(dailyFlightSynthetic.summaryLine || '').trim(),
-            flights: syntheticFlights
+            flights: syntheticFlights,
+            crewReviewIssues: dailyFlightSynthetic.reviewIssues || []
           });
           }
         }
@@ -844,6 +846,7 @@ function submitBriefingToLog(payload, sync) {
   const ss = sync ? sync.ss : SpreadsheetApp.getActiveSpreadsheet();
   const logSheet = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS);
   if (!logSheet) throw new Error("Sheet 'LOG_Flights' not found.");
+  _flightCrewValidateBriefing_(ss, payload, sync);
 
   // Construct the row to match your 25-column structure exactly
   const newRow = [
@@ -1062,7 +1065,7 @@ function _initializeWBFromSpreadsheet_(ss, flightId) {
     : (rawData || {});
   let pax = Array.isArray(legPayload.pax) ? legPayload.pax.slice() : [];
   
-  pax = pax.filter(p => !crew.members.some(member => _dutyPilotLikelySame_(member.name, p.name)));
+  pax = pax.filter(p => !crew.members.some(member => _flightCrewSame_(member.name, p.name)));
   // Build cargo manifest: list each passenger's cargo and freight separately
   const cargoManifest = [];
   pax.forEach(p => {
@@ -1119,7 +1122,7 @@ function _initializeWBFromSpreadsheet_(ss, flightId) {
         : (legRawData || {});
       const legPax = Array.isArray(legData.pax) ? legData.pax : [];
       const nonFreightPax = legPax.filter(p => String(p.name || '').toUpperCase() !== 'FREIGHT' &&
-        !crew.members.some(member => _dutyPilotLikelySame_(member.name, p.name)));
+        !crew.members.some(member => _flightCrewSame_(member.name, p.name)));
       nonFreightPax.forEach(pax => {
         const key = String(pax.name || '').trim();
         if (!passsengerSeen[key]) {
@@ -1177,7 +1180,7 @@ function _initializeWBFromSpreadsheet_(ss, flightId) {
   // Define seat configuration with loading priority
   const seatDefinitions = [
     { id: 'pilot', label: 'Pilot Seat', arm: pilotArm, weight: toNum(aircraftObj.PILOT_SEAT_KGS, 0), priority: 1, required: true, locked: true },
-    { id: 'copilot', label: 'Copilot Seat', arm: getStationArm(['COPILOT', 'CO-PILOT', 'RIGHT_FRONT'], pilotArm), weight: toNum(aircraftObj.PILOT_SEAT_KGS, 0), priority: 2, required: !!crew.copilot, locked: !!crew.copilot },
+    { id: 'copilot', label: 'Copilot Seat', arm: getStationArm(['COPILOT', 'CO-PILOT', 'RIGHT_FRONT'], pilotArm), weight: toNum(aircraftObj.PILOT_SEAT_KGS, 0), priority: 2, required: false, locked: false },
     { id: 'lh-mid', label: 'LH Mid Seat', arm: midArm, weight: toNum(aircraftObj.MID_SEAT_KGS, 0), priority: 3, required: false, locked: false },
     { id: 'rh-mid', label: 'RH Mid Seat', arm: midArm, weight: toNum(aircraftObj.MID_SEAT_KGS, 0), priority: 4, required: false, locked: false },
     { id: 'lh-aft', label: 'LH Aft Seat', arm: aftArm, weight: toNum(aircraftObj.AFT_SEAT_KGS, 0), priority: 5, required: false, locked: false },
@@ -1188,6 +1191,9 @@ function _initializeWBFromSpreadsheet_(ss, flightId) {
   const seatsNeededForThisLeg = Math.min(thisLegPassengers.length + crew.members.length, 6);
   const totalSeatsOnAircraft = Math.min(maxPaxInMission + crew.members.length, 6);
   const crewOccupants = crew.copilot && crew.members[1].student ? [crew.members[1], crew.members[0]] : crew.members;
+  if (thisLegPassengers.length + crew.members.length > seatDefinitions.length) {
+    throw new Error('Assigned occupants exceed the aircraft seating capacity.');
+  }
 
   // Assign passengers on THIS leg to seats (by weight, heaviest front)
   const seatAssignments = {};
@@ -1237,15 +1243,29 @@ function _initializeWBFromSpreadsheet_(ss, flightId) {
   });
 
   if (savedSeats) {
-    const front = ['Pilot Seat', 'Copilot Seat'].slice(0, crew.members.length).map(name => savedSeats[name]);
-    if (front.every(seat => seat && seat.passenger && crew.members.some(member => _dutyPilotLikelySame_(member.name, seat.passenger.name))) &&
-        new Set(front.map(seat => _dutyPilotNorm_(seat.passenger.name))).size === crew.members.length) {
+    const occupied = Object.values(savedSeats).filter(seat => seat && seat.status === 'installed' && seat.passenger);
+    const planned = Object.values(seatAssignments).filter(seat => seat.passenger).map(seat => seat.passenger.name);
+    if (new Set(occupied.map(seat => _flightCrewKey_(seat.passenger.name))).size !== occupied.length) {
+      throw new Error('Duplicate identity in saved W&B seating.');
+    }
+    if (occupied.length && Object.keys(savedSeats).some(name => seatDefinitions.some(seat => seat.label === name)) &&
+        !crew.members.every(member => occupied.some(seat => _flightCrewSame_(member.name, seat.passenger.name)))) {
+      throw new Error('Saved W&B is missing assigned crew; review the load without resetting its seating.');
+    }
+    if (crew.members.every(member => occupied.some(seat => _flightCrewSame_(member.name, seat.passenger.name)))) {
+      if (!planned.every(name => occupied.some(seat => _flightCrewSame_(name, seat.passenger.name)))) {
+        throw new Error('Saved W&B seating is missing a planned occupant; review the load.');
+      }
+      if (Object.keys(savedSeats).some(name => !seatDefinitions.some(seat => seat.label === name))) {
+        throw new Error('Saved W&B contains an unknown aircraft seat.');
+      }
       Object.keys(seatAssignments).forEach(id => {
         const seat = seatAssignments[id], saved = savedSeats[seat.label];
         if (!saved) return;
         seat.passenger = saved.passenger || null;
         seat.occupiedWeight = seat.passenger ? toNum(seat.passenger.actualWeight, toNum(seat.passenger.weight, 0)) : 0;
-        seat.status = seat.locked ? 'installed' : saved.status;
+        if (seat.locked && saved.status !== 'installed') throw new Error('Required aircraft seat must remain installed.');
+        seat.status = saved.status;
         seat.enabled = seat.status === 'installed';
         seat.isOccupied = !!seat.passenger;
       });
@@ -1532,24 +1552,45 @@ function _saveWBToLog_(flightId, wbPayload, sync) {
   };
   if (wbPayload && wbPayload.crew) {
     const expected = _flightCrewForRow_(ss, data[targetRow - 1]);
-    if (!_dutyPilotLikelySame_(expected.pic, wbPayload.crew.pic) ||
-        _dutyPilotNorm_(expected.copilot) !== _dutyPilotNorm_(wbPayload.crew.copilot)) {
+    if (!_flightCrewSame_(expected.pic, wbPayload.crew.pic) ||
+        _flightCrewKey_(expected.copilot) !== _flightCrewKey_(wbPayload.crew.copilot) ||
+        !Array.isArray(wbPayload.crew.members) || wbPayload.crew.members.length !== expected.members.length ||
+        !expected.members.every(member => wbPayload.crew.members.filter(candidate =>
+          _flightCrewSame_(candidate.name, member.name) && candidate.role === member.role).length === 1)) {
       throw new Error('W&B seating cannot change the assigned flight crew.');
     }
     const occupants = Object.values(wbPayload.seats || {}).filter(seat => seat.status === 'installed' && seat.passenger);
-    if (new Set(occupants.map(seat => _dutyPilotNorm_(seat.passenger.name))).size !== occupants.length) {
+    if (new Set(occupants.map(seat => _flightCrewKey_(seat.passenger.name))).size !== occupants.length) {
       throw new Error('Duplicate identity in W&B seating.');
     }
     expected.members.forEach(member => {
-      const seat = occupants.find(seat => _dutyPilotLikelySame_(seat.passenger.name, member.name));
-      if (!seat || !seat.locked || !(Number(seat.passenger.actualWeight) > 0) || seat.passenger.verified !== true) {
-        throw new Error('Both assigned crew seats and verified actual body weights are required.');
+      const seat = occupants.find(seat => _flightCrewSame_(seat.passenger.name, member.name));
+      if (!seat || _flightCrewUnassigned_(member.name)) {
+        throw new Error('Every assigned crew member must occupy an installed aircraft seat.');
+      }
+    });
+    if (occupants.some(seat => !Number.isFinite(Number(seat.passenger.actualWeight)) ||
+        !(Number(seat.passenger.actualWeight) > 0) || seat.passenger.verified !== true)) {
+      throw new Error('All occupants require verified actual body weights.');
+    }
+    const configuration = _initializeWBFromSpreadsheet_(ss, flightId);
+    if (Object.entries(configuration.seats).some(([name, seat]) => seat.locked &&
+        wbPayload.seats?.[name]?.status !== 'installed')) {
+      throw new Error('Required aircraft seat must remain installed.');
+    }
+    Object.entries(wbPayload.seats || {}).forEach(([name, seat]) => {
+      const approved = configuration.seats[name];
+      if (!approved || !['installed', 'cargo', 'base'].includes(seat.status) ||
+          Number(seat.arm) !== Number(approved.arm) ||
+          (approved.locked && seat.status !== 'installed') ||
+          (seat.passenger && seat.status !== 'installed')) {
+        throw new Error('W&B seat does not match the approved aircraft configuration: ' + name);
       }
     });
   }
 
   const pilotName = String(wbPayload && wbPayload.pilot || '').trim();
-  if (pilotName && !_dutyPilotLikelySame_(pilotName, data[targetRow - 1][LOG_FLIGHT_COL.PILOT])) {
+  if (pilotName && !_flightCrewSame_(pilotName, data[targetRow - 1][LOG_FLIGHT_COL.PILOT])) {
     throw new Error('Physical W&B seating cannot change the recorded PIC.');
   }
   logSheet.getRange(targetRow, LOG_FLIGHT_COL.ACTUAL_LOAD_JSON + 1).setValue(JSON.stringify(merged));

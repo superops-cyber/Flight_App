@@ -4,33 +4,37 @@ function flightCrewResolve(mission) {
   const meta = source.meta || {};
   const saved = source.crew || {};
   const nameOf = value => String(value && typeof value === 'object' ? value.name || '' : value || '').trim();
-  const pic = nameOf(saved.pic || source.pilot || meta.pilot);
-  const copilot = nameOf(saved.copilot || source.copilot || meta.copilot);
-  const key = value => nameOf(value).toUpperCase();
+  const pic = nameOf(source.pilot || meta.pilot || saved.pic);
+  const copilot = nameOf(Object.hasOwn(source, 'copilot') ? source.copilot : Object.hasOwn(meta, 'copilot') ? meta.copilot : saved.copilot);
+  const key = value => nameOf(value).replace(/\s+/g, ' ').toUpperCase();
   if (pic && copilot && key(pic) === key(copilot)) throw new Error('PIC and copilot must be different people.');
   const data = typeof appData === 'object' && appData ? appData : window.appData;
   const members = [pic, copilot].filter(Boolean).map((name, index) => {
-    const registered = (data && data.pilots || []).find(person => key(person.name) === key(name));
+    const matches = (data && data.pilots || []).filter(person => key(person.name) === key(name));
+    if (matches.length > 1) throw new Error('Ambiguous registered crew identity: ' + name);
+    const registered = matches[0];
     const stored = (saved.members || []).find(person => key(person.name) === key(name));
     const person = registered || stored || {};
     const weight = Number(person.weight ?? person.Weight_KGS ?? person.plannedWeight);
     const personType = String(person.personType || person.PERSON_TYPE || '').trim().toUpperCase();
-    return { name, role: index ? 'COPILOT' : 'PIC', personType,
+    const provisional = ['TBD', 'PILOT TBD', 'UNASSIGNED'].includes(key(name));
+    return { name, role: index ? 'COPILOT' : 'PIC', personType, provisional,
       student: personType === 'STUDENT' || personType === 'ALUNO' || person.student === true,
-      plannedWeight: Number.isFinite(weight) && weight > 0 ? weight : null };
+      plannedWeight: provisional ? 90 : Number.isFinite(weight) && weight > 0 ? weight : null };
   });
-  return { version: 1, pic, copilot, members };
+  return { version: 2, pic, copilot, members };
 }
 
 function flightCrewIsName(crew, name) {
-  return (crew && crew.members || []).some(member => String(member.name).trim().toUpperCase() === String(name || '').trim().toUpperCase());
+  const key = value => String(value || '').trim().replace(/\s+/g, ' ').toUpperCase();
+  return (crew && crew.members || []).some(member => key(member.name) === key(name));
 }
 
 function flightCrewPassengers(mission, leg) {
   const crew = flightCrewResolve(mission);
   const seen = new Set();
   return (leg && leg.pax || []).filter(person => {
-    const name = String(person.name || '').trim().toUpperCase();
+    const name = String(person.name || '').trim().replace(/\s+/g, ' ').toUpperCase();
     if (!name || name === 'FREIGHT' || String(person.category || '').toUpperCase() === 'FREIGHT' ||
         flightCrewIsName(crew, person.name) || seen.has(name)) return false;
     seen.add(name);

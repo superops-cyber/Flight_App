@@ -74,8 +74,8 @@ npm run release:deploy:legacy
 
 #### Phase 4A: database effects
 
-The prepared builds are `flightdeck-2026.12.30.1`, `flightdeck-shell-v19`
-and `offline-api-2026.12.30.1`. They are not published by local tests.
+The prepared builds are `flightdeck-2026.12.30.2`, `flightdeck-shell-v20`
+and `offline-api-2026.12.30.2`. They are not published by local tests.
 The existing development write flag and spreadsheet ID remain unchanged.
 
 Debrief replay reuses the online tach, inspection, discrepancy/audit, onboard
@@ -115,8 +115,10 @@ Phase 4A independent-review corrections:
 - The shared frontend crew resolver is included by Dispatch and PilotApp.
   Briefing persists the same crew identities in Actual_Load_JSON; W&B
   preserves them separately from physical seats. Students default left and
-  PIC/instructors right; qualified copilots default right. Both crew seats
-  remain reserved. Swap Crew Seats changes seating and CG, never PIC authority.
+  PIC/instructors right; qualified copilots default right. These are initial
+  defaults only. Move/swap occupants among installed aircraft seats using the
+  existing Tab 3 controls, including a rear seat for a student or copilot.
+  Physical seating changes CG, never PIC authority or crew classification.
   Verify/correct crew weights using the existing W&B controls before saving.
   Drafts preserve seat swaps across refresh/restart and fresh default downloads.
 - Gross weight already includes both crew and installed seat structure once.
@@ -142,6 +144,28 @@ Phase 4A independent-review corrections:
   tach reading cannot replace a newer downloaded reading.
   Online PIC/copilot email recipients are deduplicated with configured extras;
   missing addresses are warned without invalidating the completed flight.
+
+Final crew validation corrections:
+
+- Crew matching uses exact whitespace-normalized identities, not the legacy
+  substring duty helper. Similarly named passengers retain their own weights.
+- New crew-schema briefings verify PIC, copilot, leg assignment and immutable
+  mission creation identity on initial save and update, online and offline.
+  Previously queued legacy operations retain their protocol and fingerprints.
+- Saved W&B retains every occupant at the actual seat arm. All assigned crew
+  must be seated once; every occupant needs a verified actual weight. Required
+  aircraft seats must remain installed, and unknown/altered seat arms fail.
+  Crew in rear seats remain crew for charges, duty and report eligibility.
+- TBD remains valid for Dispatch planning with the existing provisional 90 kg
+  planning weight clearly labeled; W&B retains its existing average-pilot
+  provisional calculation. Neither can satisfy operational release or
+  mission approval requirements.
+- Duty summaries report malformed historical flight/Dispatch evidence per
+  flight, retaining verified registered PIC evidence and continuing valid
+  same-day flights. No historical copilot is guessed; strict synchronization
+  and receipt reconciliation still reject corrupted new-schema evidence.
+- Offline seat-reference reads use the configured development spreadsheet
+  through a read-only facade; notification deferral remains unchanged.
 
 After review and deployment approval:
 
@@ -225,8 +249,8 @@ automatically. The report contains operational identifiers and error details;
 handle it as flight data and share it only with authorized personnel.
 
 After the update has activated, the application label is
-`flightdeck-2026.12.30.1`, the backend reports `offline-api-2026.12.30.1`,
-and the shell cache is `flightdeck-shell-v19`. The update waits until all app
+`flightdeck-2026.12.30.2`, the backend reports `offline-api-2026.12.30.2`,
+and the shell cache is `flightdeck-shell-v20`. The update waits until all app
 windows are closed; do not force activation during a flight.
 Use **Export sync diagnostics** for the local queue report. With the correct
 account authenticated, **Verify committed receipts** checks successive queued

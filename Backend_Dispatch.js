@@ -77,14 +77,14 @@ function _saveMissionLocked_(data) {
  const dispatchSheet = getRequiredSheet_(ss, APP_SHEETS.DISPATCH, "saveMission");
  const transSheet = ss.getSheetByName(APP_SHEETS.TRANSACTIONS);
  const assignedCrew = _flightCrewResolve_(ss, { pilot: data.pilot, copilot: data.copilot || '' }, data.pilot);
- if (assignedCrew.members.some(function(member) { return member.plannedWeight == null; })) {
+ if (assignedCrew.members.some(function(member) { return !_flightCrewUnassigned_(member.name) && member.plannedWeight == null; })) {
    throw new Error('Registered body weight is required for every assigned crew member.');
  }
  data.pilot = assignedCrew.pic;
  data.copilot = assignedCrew.copilot;
  (data.legs || []).forEach(function(leg) {
    leg.pax = (leg.pax || []).filter(function(person) {
-     return !assignedCrew.members.some(function(member) { return _dutyPilotLikelySame_(member.name, person.name); });
+     return !assignedCrew.members.some(function(member) { return _flightCrewSame_(member.name, person.name); });
    });
    leg.crew = assignedCrew;
  });
@@ -123,7 +123,7 @@ function _saveMissionLocked_(data) {
 
  const pilotAuthorized = isPilotAuthorizedForAircraftRole_(null, header.pilot, aircraftType, 'Operational', header.date)
    || isPilotAuthorizedForAircraftRole_(null, header.pilot, aircraftType, 'Instructor', header.date);
- if (!pilotAuthorized) {
+ if (!pilotAuthorized && !_flightCrewUnassigned_(header.pilot)) {
    throw new Error(
      "Pilot " + header.pilot + " is not authorized for aircraft type " + aircraftType + "."
    );
@@ -352,6 +352,7 @@ acft: String(mainRow[DISPATCH_COL.AIRCRAFT]),
 pilot: String(mainRow[DISPATCH_COL.PILOT]),
 copilot: String(mainRow[DISPATCH_COL.COPILOT] || ''),
 crew: _flightCrewResolve_(ss, {}, mainRow[DISPATCH_COL.PILOT], mainRow),
+missionCreationId: _missionCreationIdFromRows_([mainRow]),
 meta: {
  date: dateStr,
  acft: String(mainRow[DISPATCH_COL.AIRCRAFT]),
@@ -1245,6 +1246,7 @@ const missionData = {
   pilot: resolvedPilot,
   copilot: resolvedCopilot,
   crew: _flightCrewResolve_(ss, { pilot: resolvedPilot, copilot: resolvedCopilot }, resolvedPilot),
+  missionCreationId: _missionCreationIdFromRows_([mainRow]),
   status: mainRow[DISPATCH_COL.STATUS] ? mainRow[DISPATCH_COL.STATUS].toString().toUpperCase() : "PENDING",
   meta: {
     date: dateStr,
@@ -1401,6 +1403,8 @@ function _saveMissionToLog_(payload, sync) {
   if (!logSheet) throw new Error("Sheet 'LOG_Flights' not found.");
 
   const data = logSheet.getDataRange().getValues();
+  const previousRow = data.slice(1).find(row => String(row[LOG_FLIGHT_COL.FLIGHT_ID]).trim() === String(payload.flightLegId || '').trim());
+  _flightCrewValidateBriefing_(ss, payload, sync, previousRow);
   if (!data || data.length < 2) {
     return submitBriefingToLog(payload, sync);
   }
@@ -1449,7 +1453,7 @@ function _saveMissionToLog_(payload, sync) {
   } else {
     if (payload.actualLoadJSON) {
       const load = JSON.parse(payload.actualLoadJSON);
-      if (load.crew) {
+      if (load.crew || JSON.parse(existing[LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] || '{}').crew) {
         const previous = JSON.parse(existing[LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] || '{}');
         existing[LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] = JSON.stringify({ ...previous, ...load });
       } else {
@@ -1650,7 +1654,7 @@ function getFlightFollowMissionsForAcft(reg) {
     var paxFiltered = pax.filter(function(p) {
       var key = String(p && p.name || '').trim().toUpperCase();
       if (!key || key === 'FREIGHT' || manifestSeen[key] ||
-          manifestCrew.members.some(function(member) { return _dutyPilotLikelySame_(member.name, p.name); })) return false;
+          manifestCrew.members.some(function(member) { return _flightCrewSame_(member.name, p.name); })) return false;
       manifestSeen[key] = true;
       return true;
     });

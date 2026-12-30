@@ -1342,6 +1342,18 @@ function _dutyFlightRowCompleted_(row) {
   return !!(asText(landed) || asText(onBlocks) || asText(brakesApplied));
 }
 
+function _flightCrewKey_(name) {
+  return String(name || '').trim().replace(/\s+/g, ' ').toUpperCase();
+}
+
+function _flightCrewSame_(a, b) {
+  return !!_flightCrewKey_(a) && _flightCrewKey_(a) === _flightCrewKey_(b);
+}
+
+function _flightCrewUnassigned_(name) {
+  return !String(name || '').trim() || ['TBD', 'PILOT TBD', 'UNASSIGNED'].includes(_flightCrewKey_(name));
+}
+
 function _flightCrewResolve_(ss, load, primaryPilot, dispatchRow) {
   var payload = typeof load === 'string' ? JSON.parse(load || '{}') : (load || {});
   var explicit = payload.crew || (payload.wb && payload.wb.crew) || {};
@@ -1352,11 +1364,11 @@ function _flightCrewResolve_(ss, load, primaryPilot, dispatchRow) {
   var seats = (payload.wb && payload.wb.seats) || payload.seats || {};
   var assignedCopilot = dispatchRow ? nameOf(dispatchRow[DISPATCH_COL.COPILOT]) : '';
   var confirmedAssignment = assignedCopilot && Object.keys(seats).some(function(key) {
-    return _dutyPilotLikelySame_(seats[key] && seats[key].passenger && seats[key].passenger.name, assignedCopilot);
+    return _flightCrewSame_(seats[key] && seats[key].passenger && seats[key].passenger.name, assignedCopilot);
   });
   var copilot = nameOf(explicit.copilot || payload.copilot || payload.copilotName ||
     ((!hasCopilot || confirmedAssignment) ? assignedCopilot : ''));
-  if (pic && copilot && _dutyPilotLikelySame_(pic, copilot)) throw new Error('PIC and copilot must be different people.');
+  if (pic && copilot && _flightCrewSame_(pic, copilot)) throw new Error('PIC and copilot must be different people.');
   var sheet = getRequiredSheet_(ss, APP_SHEETS.PILOTS, 'flight crew identities');
   var rows = sheet.getDataRange().getValues();
   var headers = (rows[0] || []).map(_toolsNormHeader_);
@@ -1367,8 +1379,8 @@ function _flightCrewResolve_(ss, load, primaryPilot, dispatchRow) {
   [pic, copilot].forEach(function(name, index) {
     if (!name) return;
     var hits = rows.slice(1).filter(function(row) {
-      return _dutyPilotNorm_(row[nameCol]) === _dutyPilotNorm_(name) ||
-        (emailCol != null && _dutyPilotNorm_(row[emailCol]) === _dutyPilotNorm_(name));
+      return _flightCrewSame_(row[nameCol], name) ||
+        (emailCol != null && _flightCrewSame_(row[emailCol], name));
     });
     if (hits.length > 1) throw new Error('Ambiguous registered crew identity: ' + name);
     var row = hits[0] || [];
@@ -1377,10 +1389,11 @@ function _flightCrewResolve_(ss, load, primaryPilot, dispatchRow) {
     var canonicalName = String(row[nameCol] || name).trim();
     var occupiedKey = Object.keys(seats).find(function(key) {
       return seats[key] && seats[key].status === 'installed' &&
-        _dutyPilotLikelySame_(seats[key].passenger && seats[key].passenger.name, canonicalName);
+        _flightCrewSame_(seats[key].passenger && seats[key].passenger.name, canonicalName);
     });
     var occupant = occupiedKey ? seats[occupiedKey].passenger : null;
     members.push({ name: canonicalName, role: index ? 'COPILOT' : 'PIC',
+      registered: hits.length === 1,
       personType: personType, student: personType === 'STUDENT' || personType === 'ALUNO',
       plannedWeight: Number.isFinite(weight) && weight > 0 ? weight : null,
       email: String(row[emailCol] || '').trim(),
@@ -1391,18 +1404,95 @@ function _flightCrewResolve_(ss, load, primaryPilot, dispatchRow) {
     copilot: members[1] ? members[1].name : '', members: members };
 }
 
-function _flightCrewForRow_(ss, flightRow) {
-  var load = JSON.parse(String(flightRow[LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] || '{}'));
+function _flightCrewForRow_(ss, flightRow, historicalReview) {
+  var issues = [];
+  var load;
+  try {
+    load = JSON.parse(String(flightRow[LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] || '{}'));
+    if (!load || typeof load !== 'object' || Array.isArray(load)) throw new Error('Invalid flight load object.');
+  } catch (error) {
+    if (!historicalReview) throw error;
+    issues.push('Invalid Actual_Load_JSON: ' + error.message);
+    load = {};
+  }
   var sheet = ss.getSheetByName(APP_SHEETS.DISPATCH);
   var matches = sheet ? sheet.getDataRange().getValues().slice(1).filter(function(row) {
     if (String(row[DISPATCH_COL.FLIGHT_ID]) !== String(flightRow[LOG_FLIGHT_COL.FLIGHT_ID]) ||
         _dutyYmd_(row[DISPATCH_COL.DATE]) !== _dutyYmd_(flightRow[LOG_FLIGHT_COL.DATE]) ||
         String(row[DISPATCH_COL.AIRCRAFT]).trim().toUpperCase() !== String(flightRow[LOG_FLIGHT_COL.ACFT]).trim().toUpperCase() ||
-        !_dutyPilotLikelySame_(row[DISPATCH_COL.PILOT], flightRow[LOG_FLIGHT_COL.PILOT])) return false;
-    var raw = JSON.parse(String(row[DISPATCH_COL.RAW_DATA] || '{}'));
+        !_flightCrewSame_(row[DISPATCH_COL.PILOT], flightRow[LOG_FLIGHT_COL.PILOT])) return false;
+    var raw;
+    try {
+      raw = JSON.parse(String(row[DISPATCH_COL.RAW_DATA] || '{}'));
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid Dispatch object.');
+    }
+    catch (error) {
+      if (!historicalReview) throw error;
+      issues.push('Invalid Dispatch RAW_DATA: ' + error.message);
+      return false;
+    }
     return !load.missionCreationId || load.missionCreationId === raw.missionCreationId;
   }) : [];
-  return _flightCrewResolve_(ss, load, flightRow[LOG_FLIGHT_COL.PILOT], matches.length === 1 ? matches[0] : null);
+  try {
+    if (issues.length) throw new Error('Historical crew evidence requires review.');
+    if (load.crew && load.crew.version >= 1 && (!_flightCrewSame_(load.crew.pic, flightRow[LOG_FLIGHT_COL.PILOT]) ||
+        !Array.isArray(load.crew.members))) throw new Error('Invalid recorded crew identity.');
+    if (load.crew && load.crew.version >= 2) {
+      if (matches.length !== 1) throw new Error('New-schema crew has no verified mission assignment.');
+      const assigned = _flightCrewResolve_(ss, {}, matches[0][DISPATCH_COL.PILOT], matches[0]);
+      if (!_flightCrewSame_(load.crew.pic, assigned.pic) ||
+          _flightCrewKey_(load.crew.copilot) !== _flightCrewKey_(assigned.copilot) ||
+          load.crew.members.length !== assigned.members.length ||
+          !assigned.members.every(member => load.crew.members.filter(candidate =>
+            _flightCrewSame_(candidate.name, member.name) && candidate.role === member.role).length === 1)) {
+        throw new Error('New-schema crew differs from verified assignment.');
+      }
+    }
+    return _flightCrewResolve_(ss, load, flightRow[LOG_FLIGHT_COL.PILOT], matches.length === 1 ? matches[0] : null);
+  } catch (error) {
+    if (!historicalReview) throw error;
+    if (!issues.length) issues.push(error.message);
+    console.warn('Flight crew review required:', flightRow[LOG_FLIGHT_COL.FLIGHT_ID], issues.join('; '));
+    var verified = _flightCrewResolve_(ss, {}, flightRow[LOG_FLIGHT_COL.PILOT]);
+    verified.members = verified.members.filter(member => member.registered);
+    verified.reviewIssues = issues;
+    return verified;
+  }
+}
+
+function _flightCrewValidateBriefing_(ss, payload, sync, previousRow) {
+  const load = JSON.parse(payload.actualLoadJSON || '{}');
+  const previous = previousRow ? JSON.parse(previousRow[LOG_FLIGHT_COL.ACTUAL_LOAD_JSON] || '{}') : {};
+  if (!load.crew && !previous.crew) return;
+  const sheet = getRequiredSheet_(ss, APP_SHEETS.DISPATCH, 'briefing crew assignment');
+  const rows = sheet.getDataRange().getValues().slice(1).filter(row =>
+    String(row[DISPATCH_COL.FLIGHT_ID]).trim() === String(payload.flightLegId || '').trim());
+  if (rows.length !== 1) throw new Error('Expected one authoritative Dispatch crew assignment.');
+  const row = rows[0];
+  const raw = JSON.parse(row[DISPATCH_COL.RAW_DATA] || '{}');
+  const expected = _flightCrewResolve_(ss, {}, row[DISPATCH_COL.PILOT], row);
+  if (_flightCrewUnassigned_(expected.pic)) throw new Error('Assigned PIC is required for briefing.');
+  const creation = String(load.missionCreationId || payload.missionCreationId || sync && sync.missionCreationId || '').trim();
+  if ((load.crew && load.crew.version >= 2 && raw.missionCreationId && !creation) ||
+      (creation && creation !== String(raw.missionCreationId || '')) ||
+      (previous.missionCreationId && previous.missionCreationId !== String(raw.missionCreationId || ''))) {
+    throw new Error('Briefing mission creation identity does not match the assigned leg.');
+  }
+  const sameCopilot = value => _flightCrewKey_(value) === _flightCrewKey_(expected.copilot);
+  if (!_flightCrewSame_(payload.pilot, expected.pic) ||
+      (Object.hasOwn(payload, 'copilot') && !sameCopilot(payload.copilot)) ||
+      (Object.hasOwn(load, 'pilot') && !_flightCrewSame_(load.pilot, expected.pic)) ||
+      (Object.hasOwn(load, 'copilot') && !sameCopilot(load.copilot))) {
+    throw new Error('Briefing cannot change the authoritative PIC or copilot.');
+  }
+  if (load.crew) {
+    if (!_flightCrewSame_(load.crew.pic, expected.pic) || !sameCopilot(load.crew.copilot) ||
+        !Array.isArray(load.crew.members) || load.crew.members.length !== expected.members.length ||
+        !expected.members.every(member => load.crew.members.filter(submitted =>
+          _flightCrewSame_(submitted.name, member.name) && submitted.role === member.role).length === 1)) {
+      throw new Error('Submitted briefing crew does not match the authoritative assignment.');
+    }
+  }
 }
 
 function _dutyDailyFlightSummary_(ss, pilotName, ymd, options) {
@@ -1428,8 +1518,13 @@ function _dutyDailyFlightSummary_(ss, pilotName, ymd, options) {
       if (rowDateYmd !== ymd) continue;
       if (!_dutyFlightRowCompleted_(row)) continue;
 
-      if (!_flightCrewForRow_(ss, row).members.some(function(member) {
-        return _dutyPilotLikelySame_(member.name, pilotTarget);
+      const crew = _flightCrewForRow_(ss, row, true);
+      if (crew.reviewIssues) {
+        if (!summary.reviewIssues) summary.reviewIssues = [];
+        summary.reviewIssues.push({ flightId: String(row[LOG_FLIGHT_COL.FLIGHT_ID]), issues: crew.reviewIssues });
+      }
+      if (!crew.members.some(function(member) {
+        return _flightCrewSame_(member.name, pilotTarget);
       })) continue;
 
       const flightId = String(row[LOG_FLIGHT_COL.FLIGHT_ID] || '').trim();
@@ -3843,7 +3938,7 @@ function _debr8AppendTrainingCheckouts_(ss, flightLegId, pilotName, trainingDebr
       var eventAt = context && context.at;
       for (var n = 1; n < dutyRows.length; n++) {
         if (_dutyYmd_(dutyRows[n][DUTY_LOG_COL.DATE]) !== flightDateYmd ||
-            !_dutyPilotLikelySame_(dutyRows[n][DUTY_LOG_COL.PILOT], studentName)) continue;
+            !_flightCrewSame_(dutyRows[n][DUTY_LOG_COL.PILOT], studentName)) continue;
         var saved = dutyRows[n][5] ? JSON.parse(dutyRows[n][5]) : {};
         if ((saved.autoSummary && saved.autoSummary.source === 'FLIGHT_ONBOARD') ||
             String(saved.description || '').indexOf('Voo automático registrado a partir do Flight_ID ') === 0) {

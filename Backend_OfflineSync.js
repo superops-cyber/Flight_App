@@ -468,6 +468,10 @@ function _offlineSyncStage_(ss, leg, at) {
     },
     ss: { getId: () => ss.getId(), getSpreadsheetTimeZone: () => zone,
       getSheetByName(name) {
+        if ([APP_SHEETS.AIRFRAMES, APP_SHEETS.ENVELOPES].includes(name)) {
+          const reference = ss.getSheetByName(name);
+          return reference ? { getDataRange: () => ({ getValues: () => reference.getDataRange().getValues() }) } : null;
+        }
         if (!allowed.includes(name)) throw new Error('Unexpected synchronization sheet: ' + name);
         if (!tables.has(name)) {
           const sheet = ss.getSheetByName(name);
@@ -623,6 +627,7 @@ function _offlineSyncApply_(ss, actor, op) {
     }
     if (body?.missionId && body.missionId !== leg.missionId) return reject('rejected', 'Mission does not match the flight leg.');
     const sync = _offlineSyncStage_(ss, leg, at);
+    sync.missionCreationId = leg ? leg.missionCreationId : '';
     let revision;
     try {
       if (method) {

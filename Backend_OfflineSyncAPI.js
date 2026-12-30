@@ -18,7 +18,7 @@ function pwaOfflineSyncAPI(action, args) {
   if (action === 'flightSyncReady') {
     const writesEnabled = PropertiesService.getScriptProperties().getProperty('ENABLE_OFFLINE_FLIGHT_SYNC') === '1';
     if (writesEnabled) _offlineSyncLedger_(ss);
-    return { authenticated: true, protocol: 1, actorKey, writesEnabled, backendVersion: 'offline-api-2026.12.30.1' };
+    return { authenticated: true, protocol: 1, actorKey, writesEnabled, backendVersion: 'offline-api-2026.12.30.2' };
   }
   if (action === 'getFlightSyncBaseline') {
     return { ..._offlineSyncBaseline_(ss, actor, args[0]), actorKey };

@@ -1759,6 +1759,9 @@ function calculateTotals() {
 
  let totalFlight = 0, totalDist = 0, groundTime = 0, anyWeightErr = false, totalCharged = 0;
  const missingCrewWeights = selectedCrew.members.filter(member => member.plannedWeight == null);
+ if (selectedCrew.members.some(member => member.provisional)) {
+   warningEl.innerHTML += '<br>PROVISIONAL PLANNING WEIGHT: 90 kg for unassigned crew; not verified for flight.';
+ }
  if (missingCrewWeights.length) {
    warningEl.innerHTML += '<br>CREW WEIGHT REQUIRED: ' + missingCrewWeights.map(member => member.name).join(', ');
  }

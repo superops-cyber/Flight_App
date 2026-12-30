@@ -1719,7 +1719,7 @@ window.submitBriefingLog = async function(missionId, opts) {
       activeMain: activeMain,
       oil: oilValue,
       volts: volts,
-      actualLoadJSON: JSON.stringify({ pilot: crew.pic, copilot: crew.copilot, crew: crew, tanks: tanks, tankKeys: Object.keys(tanks), activeMain: activeMain, ambosEnabled: !!window.briefAircraftSupportsAmbos_, fuelTotal: fuelTotal, oil: oilValue, legs: legsData, savedAt: new Date().toISOString() }),
+      actualLoadJSON: JSON.stringify({ pilot: crew.pic, copilot: crew.copilot, crew: crew, missionCreationId: window.currentBriefingMission.missionCreationId || '', tanks: tanks, tankKeys: Object.keys(tanks), activeMain: activeMain, ambosEnabled: !!window.briefAircraftSupportsAmbos_, fuelTotal: fuelTotal, oil: oilValue, legs: legsData, savedAt: new Date().toISOString() }),
       savedAt: new Date().toISOString(),
       userAgent: navigator.userAgent
     };
@@ -1796,7 +1796,6 @@ window.tab2LoadAircraftThenAdvance = function() {
 };
 
 </script>
-
 
 
 
