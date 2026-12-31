@@ -406,6 +406,7 @@
         <div id="calendar"></div>
       </div>
     </div>
+    <?!= include('FlightCrew'); ?>
     <div id="view-dispatch" class="view-section"><?!= include('View_Dispatch'); ?></div>
     <div id="view-supervisor" class="view-section"><?!= include('View_Supervisor'); ?><?!= include('RunwayBriefingCard'); ?></div>
       <div id="portal-config" data-build-stamp="<?!= String(buildStamp + ' v3').replace(/&/g, '&amp;').replace(/"/g, '&quot;') ?>" data-web-app-url="<?!= String(typeof webAppUrl === 'string' ? webAppUrl : '').replace(/&/g, '&amp;').replace(/"/g, '&quot;') ?>" style="display:none;"></div>
