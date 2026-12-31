@@ -331,6 +331,42 @@ test('saved manual crew seating survives server initialization and offline dupli
   assert.deepEqual(s.table('LOG_Flights'), before);
 });
 
+test('online and offline W&B restoration preserve actual load when a planned passenger is not flying', () => {
+  for (const online of [true, false]) {
+    const s = crewWBFixture();
+    s.activate();
+    const wb = s.context._initializeWBFromSpreadsheet_(s.ss, A);
+    const noShowSeat = Object.values(wb.seats).find(seat => seat.passenger?.name === 'Passenger Three');
+    assert.ok(noShowSeat);
+    noShowSeat.passenger = null;
+    noShowSeat.occupiedWeight = 0;
+    Object.values(wb.seats).forEach(seat => {
+      if (seat.passenger) {
+        seat.passenger.actualWeight = seat.passenger.weight;
+        seat.passenger.verified = true;
+      }
+    });
+    const expectedNames = Object.values(wb.seats).filter(seat => seat.status === 'installed' && seat.passenger)
+      .map(seat => seat.passenger.name).sort();
+    const expectedWeight = Object.values(wb.seats).reduce((sum, seat) => sum + (seat.passenger?.actualWeight || 0), 0);
+    if (online) {
+      assert.equal(s.online(() => s.context.saveWBToLog(A, wb)), true);
+    } else {
+      const op = s.operation('saveWBToLog', [A, wb]);
+      const result = s.apply(op);
+      assert.equal(result.status, 'persisted', result.error);
+      assert.equal(s.apply(op).duplicate, true);
+    }
+    const restored = s.context._initializeWBFromSpreadsheet_(s.ss, A);
+    const restoredOccupants = Object.values(restored.seats).filter(seat => seat.status === 'installed' && seat.passenger);
+    assert.deepEqual(restoredOccupants.map(seat => seat.passenger.name).sort(), expectedNames);
+    assert.ok(!restoredOccupants.some(seat => seat.passenger.name === 'Passenger Three'));
+    assert.equal(restoredOccupants.reduce((sum, seat) => sum + seat.occupiedWeight, 0), expectedWeight);
+    assert.equal(restored.crew.members.length + restoredOccupants.filter(seat =>
+      !restored.crew.members.some(member => s.context._flightCrewSame_(member.name, seat.passenger.name))).length, 4);
+  }
+});
+
 test('historical nested/legacy seats and explicit crew fields resolve only assigned or explicit crew', () => {
   for (const load of [
     { copilot: 'Test Student', wb: { seats: { left: { passenger: { name: 'Test Student' } } } } },

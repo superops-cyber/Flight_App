@@ -1244,7 +1244,6 @@ function _initializeWBFromSpreadsheet_(ss, flightId) {
 
   if (savedSeats) {
     const occupied = Object.values(savedSeats).filter(seat => seat && seat.status === 'installed' && seat.passenger);
-    const planned = Object.values(seatAssignments).filter(seat => seat.passenger).map(seat => seat.passenger.name);
     if (new Set(occupied.map(seat => _flightCrewKey_(seat.passenger.name))).size !== occupied.length) {
       throw new Error('Duplicate identity in saved W&B seating.');
     }
@@ -1253,9 +1252,6 @@ function _initializeWBFromSpreadsheet_(ss, flightId) {
       throw new Error('Saved W&B is missing assigned crew; review the load without resetting its seating.');
     }
     if (crew.members.every(member => occupied.some(seat => _flightCrewSame_(member.name, seat.passenger.name)))) {
-      if (!planned.every(name => occupied.some(seat => _flightCrewSame_(name, seat.passenger.name)))) {
-        throw new Error('Saved W&B seating is missing a planned occupant; review the load.');
-      }
       if (Object.keys(savedSeats).some(name => !seatDefinitions.some(seat => seat.label === name))) {
         throw new Error('Saved W&B contains an unknown aircraft seat.');
       }
