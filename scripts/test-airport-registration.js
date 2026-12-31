@@ -125,7 +125,8 @@ test('coordinate parser rejects ambiguity, conflicting signs, invalid minutes an
 test('online and PWA takeoff and arrival calculations reject unknown or missing surface factors', () => {
   const paths = [
     [path.join(__dirname, '..', 'Tab4_Performance.html'), path.join(__dirname, '..', 'Tab7_Arrival.html')],
-    [path.join(__dirname, '..', '..', 'Flight_App_PWA', 'index.html'), path.join(__dirname, '..', '..', 'Flight_App_PWA', 'index.html')]
+    [path.join(process.env.PWA_TEST_ROOT || path.join(__dirname, '..', '..', 'Flight_App_PWA'), 'index.html'),
+      path.join(process.env.PWA_TEST_ROOT || path.join(__dirname, '..', '..', 'Flight_App_PWA'), 'index.html')]
   ];
   function section(text, from, to) {
     const a = text.indexOf(from), b = text.indexOf(to, a + from.length);

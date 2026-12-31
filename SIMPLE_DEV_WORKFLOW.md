@@ -70,6 +70,55 @@ npm run release:deploy:legacy
 
 ## Offline sync development spreadsheet
 
+### Phase 4B: offline communications (review build)
+
+The review builds are `flightdeck-2026.12.31.1`, `flightdeck-shell-v21`
+and `offline-api-2026.12.31.1`. They are not deployed by local tests.
+No notification is sent unless flight synchronization is enabled and both
+`ENABLE_OFFLINE_NOTIFICATIONS=1` and `OFFLINE_NOTIFICATION_START_AT` are
+configured in the target script. The latter must be an explicit UTC ISO
+timestamp such as `2026-12-31T12:00:00Z`. Set it only after deployment
+approval; do not backdate it to send historical messages.
+
+Audit of the original online paths:
+
+- Dispatch release email uses `sendDispatchEmail` and the existing release
+  recipients; release Chat uses `_sendDispatchPreviewToChat`.
+- Flight-follow email uses `sendFlightFollowMessage` and the configured
+  recipients; station-passage email and enroute Chat reuse their existing
+  messages and functions.
+- Post-flight email uses `_sendPostFlightReportToStudent_`, including assigned
+  instructor/student and configured additional recipients. Maintenance
+  discrepancy email uses the original maintenance template after verifying
+  the committed discrepancy IDs.
+- `submitRunwayApprovalRequest` creates a pending supervisor-review request;
+  that path does not itself send an email. No new notification is invented.
+
+Each notification has its own ledger status and original event time. The PWA
+checks pending items after synchronization or when the pilot selects **Check
+notification delivery**. A pending airborne/waypoint or station-passage
+notification expires after 24 hours; other notifications expire after 72
+hours. Future timestamps, pre-activation events, redacted request evidence,
+and older Phase 4A deferred entries require review and are not automatically
+sent. Delayed messages identify the recorded event time. A device clock that
+was incorrect at the event can require manual review; do not treat an old
+position as a current position.
+
+`accepted` means only that the external service accepted the request; it is
+not proof that recipients received it. A lost acknowledgement or interrupted
+attempt stays `uncertain` or `sending` and is never automatically resent.
+Independently verify the exact attempt with the service or recipient before
+using **Verified delivered** or **Verified not delivered — retry**. A
+`sending` attempt cannot be resolved for 35 minutes. An authorized retry is
+still subject to the freshness limit. External email and Chat services do not
+provide an end-to-end exactly-once delivery guarantee.
+
+The receipt, its digest, and the committed flight are not altered by delivery
+or notification failure. Tests use mock email, Chat and spreadsheet services;
+they do not enable these properties or send messages. Browser testing and
+deployment must use an isolated development account, spreadsheet and
+explicitly approved test recipients.
+
 ### Development flight replay (approval required before publishing)
 
 #### Phase 4A: database effects

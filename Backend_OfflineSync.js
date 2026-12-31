@@ -221,8 +221,10 @@ function _offlineSyncReconcileEffects_(ss, actor, request) {
     let previous = JSON.parse(row[8]);
     const recoverStudentDuty = previous?.version === 1 && row[6] === 'recordDebriefLog' &&
       previous.items.some(item => item.key === 'student_duty' && item.status === 'not_applicable');
-    if (previous?.version === 1 && previous.items.every(item => ['completed', 'not_applicable', 'review_required'].includes(item.status)) &&
-        previous.items.every(item => item.status !== 'review_required' || item.key === 'external_notifications') && !recoverStudentDuty) {
+    if (previous?.version === 1 && previous.items.every(item => item.key.startsWith('notification_') ||
+          ['completed', 'not_applicable', 'review_required'].includes(item.status)) &&
+        previous.items.every(item => item.status !== 'review_required' || item.key === 'external_notifications' ||
+          item.key.startsWith('notification_')) && !recoverStudentDuty) {
       return { status: 'completed', operationId: row[0], effects: previous, duplicate: true };
     }
     const args = JSON.parse(row[9]);
@@ -280,7 +282,7 @@ function _offlineSyncReconcileEffects_(ss, actor, request) {
       console.warn('Effect reconciliation batch was not confirmed:', row[0], error.message);
       return { status: 'retry', error: 'Effects were not confirmed. Reverify before retrying; original receipt is preserved.' };
     }
-    const unfinished = effects.items.filter(item => item.key !== 'external_notifications' &&
+    const unfinished = effects.items.filter(item => item.key !== 'external_notifications' && !item.key.startsWith('notification_') &&
       !['completed', 'not_applicable'].includes(item.status));
     return { status: unfinished.length ? 'review_required' : 'completed', operationId: row[0], effects,
       ...(unfinished.length ? { error: unfinished.map(item => item.key + ': ' + item.status + (item.detail ? ' - ' + item.detail : '')).join('; ') } : {}) };
@@ -494,7 +496,9 @@ function _offlineSyncStage_(ss, leg, at) {
 
 function _offlineSyncEffects_(sync, actor, op, previous) {
   const old = previous && previous.version === 1 ? previous : null;
-  const state = { version: 1, eventAt: sync.at.toISOString(), missionCreationId: op.missionCreationId || '', items: [] };
+  const state = { version: 1, eventAt: sync.at.toISOString(),
+    sourceQueuedAt: previous?.sourceQueuedAt || op.queuedAt, missionCreationId: op.missionCreationId || '', items: [] };
+  if (!previous || previous.notificationPlanVersion === 1) state.notificationPlanVersion = 1;
   const context = { ss: sync.ss, at: sync.at, actor: actor.email, suppressNotifications: true, operationId: op.id };
   const effect = (key, applicable, run) => {
     const saved = old && old.items.find(item => item.key === key);
@@ -512,15 +516,18 @@ function _offlineSyncEffects_(sync, actor, op, previous) {
     }
   };
   const body = op.args[0];
+  let maintenanceResult;
   if (op.method === 'recordDebriefLog') {
     const row = sync.debrief.flightRow;
     const flightId = op.flightLegId;
     const training = body.trainingDebrief;
     effect('aircraft_tach', true, () => _debriefUpdateAircraftTach_(sync.ss, row));
-    effect('maintenance_discrepancies', !!String(row[LOG_FLIGHT_COL.SQUAWKS] || '').trim(), () =>
-      _toolsAddDebriefSquawksToAircraft_({ aircraftReg: row[LOG_FLIGHT_COL.ACFT], squawks: row[LOG_FLIGHT_COL.SQUAWKS],
+    effect('maintenance_discrepancies', !!String(row[LOG_FLIGHT_COL.SQUAWKS] || '').trim(), () => {
+      maintenanceResult = _toolsAddDebriefSquawksToAircraft_({ aircraftReg: row[LOG_FLIGHT_COL.ACFT], squawks: row[LOG_FLIGHT_COL.SQUAWKS],
         reportDate: row[LOG_FLIGHT_COL.DATE], tachAtReport: row[LOG_FLIGHT_COL.END_TACH],
-        reportedBy: row[LOG_FLIGHT_COL.PILOT], sourceFlightLegId: flightId }, context));
+        reportedBy: row[LOG_FLIGHT_COL.PILOT], sourceFlightLegId: flightId }, context);
+      return maintenanceResult;
+    });
     effect('student_duty', true, () => {
       const result = _dutyPersistOnboardAlunoRowsFromFlight_(sync.ss, row, flightId, context);
       if (result.some(item => item?.success === false || item?.error)) throw new Error('Student duty save failed.');
@@ -551,16 +558,24 @@ function _offlineSyncEffects_(sync, actor, op, previous) {
       if (result !== true) throw new Error('Fuel inventory did not confirm the change.');
     });
   }
-  if (['recordDebriefLog', 'sendFlightFollowMessage', 'sendEnroutePositionReport', 'sendDispatchEmail'].includes(op.method) ||
-      op.method === 'releaseBrakes' && (body.chatMessage || body.webhookUrl)) {
-    state.items.push({ key: 'external_notifications', status: 'review_required',
-      detail: 'External notifications are excluded from Phase 4A; no historical delivery attempted.' });
+  if (previous) {
+    const savedNotifications = _offlineSyncEffectReport_(previous).items.filter(item =>
+      item.key === 'external_notifications' || item.key.startsWith('notification_'));
+    const unresolvedMaintenance = savedNotifications.find(item => item.key === 'notification_maintenance_email' &&
+      item.unavailable && item.autoEligibleAtCreation && item.status === 'review_required');
+    if (previous.notificationPlanVersion === 1 && unresolvedMaintenance && maintenanceResult?.added > 0) {
+      const replanned = _offlineNotificationPlan_(op, maintenanceResult).find(item => item.key === unresolvedMaintenance.key);
+      if (replanned) savedNotifications.splice(savedNotifications.indexOf(unresolvedMaintenance), 1, replanned);
+    }
+    state.items.push(...savedNotifications);
+  } else {
+    state.items.push(..._offlineNotificationPlan_(op, maintenanceResult));
   }
   return state;
 }
 
 function _offlineSyncEffectStatus_(state) {
-  return state.items.some(item => !['completed', 'not_applicable'].includes(item.status)) ? 'NEEDS_REVIEW' : 'COMPLETED';
+  return state.items.some(item => !['completed', 'not_applicable', 'accepted', 'delivered'].includes(item.status)) ? 'NEEDS_REVIEW' : 'COMPLETED';
 }
 
 function _offlineSyncApply_(ss, actor, op) {

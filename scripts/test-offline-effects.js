@@ -51,6 +51,7 @@ function fixture() {
   const context = vm.createContext({
     Date, console: { warn: noop, log: noop },
     SpreadsheetApp: {
+      flush: noop,
       getActiveSpreadsheet() { assert.ok(activeAllowed, 'Unexpected active/production spreadsheet access'); return ss; },
       openById(id) { opened.push(id); assert.equal(id, 'development-only'); return ss; }
     },
@@ -111,7 +112,7 @@ function fixture() {
   });
   for (const file of ['AppUtils.js', 'Backend_Utils.js', 'Backend_Dispatch.js', 'Backend_Flight.js',
     'Backend_Pilot.js', 'Backend_Other.js', 'Backend_Sync.js', 'Backend_OfflinePackage.js',
-    'Backend_OfflineSync.js', 'Backend_OfflineSyncAPI.js']) {
+    'Backend_OfflineSync.js', 'Backend_OfflineNotifications.js', 'Backend_OfflineSyncAPI.js']) {
     vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), context, { filename: file });
   }
   context.invalidateScheduledMissionsCache_ = noop;
@@ -899,13 +900,231 @@ test('atomic effect staging extends physical grids and retains existing aircraft
   assert.equal(s.table('LOG_Duty').length, 2);
 });
 
+function enableNotifications(s, start = new Date(Date.now() - 4 * 86400000).toISOString()) {
+  s.properties.ENABLE_OFFLINE_NOTIFICATIONS = '1';
+  s.properties.OFFLINE_NOTIFICATION_START_AT = start;
+}
+
+function notification(s, operationId, key) {
+  return JSON.parse(s.table('OFFLINE_SYNC_REVIEW').find(row => row[0] === operationId)[8])
+    .items.find(item => item.key === key);
+}
+
+test('notification delivery is independent, receipt-verified and at most once on replay', () => {
+  const s = fixture(); s.activate(); enableNotifications(s);
+  const op = s.operation('sendDispatchEmail', [{
+    emails: ['ops@example.test'], subject: 'Dispatch Release', message: 'Fixture release'
+  }], A, new Date().toISOString());
+  const saved = s.apply(op);
+  assert.equal(saved.status, 'persisted', saved.error);
+  const receipt = clone(s.table('OFFLINE_SYNC_REVIEW').find(row => row[0] === op.id).slice(0, 7));
+  assert.equal(notification(s, op.id, 'notification_dispatch_email').status, 'pending');
+  const req = { operationId: op.id, key: 'notification_dispatch_email' };
+  const send = s.context.MailApp.sendEmail;
+  s.context.MailApp.sendEmail = message => {
+    assert.equal(s.context._offlineNotificationDeliver_(s.ss, s.actor, req).status, 'sending');
+    send(message);
+  };
+  assert.equal(s.context._offlineNotificationDeliver_(s.ss, s.actor, req).status, 'accepted');
+  assert.equal(s.notifications.length, 1);
+  assert.match(s.notifications[0][0].body, /Recorded event time \(UTC\):/);
+  assert.equal(s.apply(op).duplicate, true);
+  assert.equal(s.context._offlineNotificationDeliver_(s.ss, s.actor, req).status, 'accepted');
+  assert.equal(s.notifications.length, 1);
+  assert.deepEqual(s.table('OFFLINE_SYNC_REVIEW').find(row => row[0] === op.id).slice(0, 7), receipt);
+});
+
+test('ambiguous delivery never auto-retries; explicit verified resolution preserves the receipt', () => {
+  const s = fixture(); s.activate(); enableNotifications(s);
+  const op = s.operation('sendDispatchEmail', [{
+    emails: ['ops@example.test'], subject: 'Release', message: 'Fixture'
+  }], A, new Date().toISOString());
+  assert.equal(s.apply(op).status, 'persisted');
+  const req = { operationId: op.id, key: 'notification_dispatch_email' };
+  s.context.MailApp.sendEmail = () => { s.notifications.push('accepted'); throw Error('lost acknowledgement'); };
+  assert.equal(s.context._offlineNotificationDeliver_(s.ss, s.actor, req).status, 'uncertain');
+  assert.equal(s.context._offlineNotificationDeliver_(s.ss, s.actor, req).status, 'uncertain');
+  assert.equal(s.notifications.length, 1);
+  const attempt = notification(s, op.id, req.key).attemptId;
+  assert.equal(s.context._offlineNotificationResolve_(s.ss, s.actor, { ...req,
+    attemptId: attempt, resolution: 'confirmed_delivered' }).status, 'rejected');
+  assert.equal(s.context._offlineNotificationResolve_(s.ss, s.actor, { ...req, authorized: true,
+    attemptId: attempt, resolution: 'confirmed_delivered' }).status, 'delivered');
+  assert.equal(s.context._offlineNotificationDeliver_(s.ss, s.actor, req).status, 'delivered');
+  assert.equal(s.notifications.length, 1);
+});
+
+test('stale and pre-activation notifications remain review-only and are never delivered', () => {
+  const s = fixture(); s.activate(); enableNotifications(s);
+  const cases = [
+    { hours: 25, subject: 'Station Passage' },
+    { hours: 73, subject: 'Dispatch Release' }
+  ];
+  for (const sample of cases) {
+    const op = s.operation('sendDispatchEmail', [{
+      emails: ['ops@example.test'], subject: sample.subject, message: 'Old event'
+    }], A, new Date(Date.now() - sample.hours * 3600000).toISOString());
+    assert.equal(s.apply(op).status, 'persisted');
+    assert.equal(s.context._offlineNotificationDeliver_(s.ss, s.actor, {
+      operationId: op.id, key: 'notification_dispatch_email'
+    }).status, 'review_required');
+  }
+  s.properties.OFFLINE_NOTIFICATION_START_AT = new Date(Date.now() - 3600000).toISOString();
+  const old = s.operation('sendFlightFollowMessage', [{ reg: 'PT-TEST', text: 'Old position' }], A,
+    new Date(Date.now() - 2 * 3600000).toISOString());
+  assert.equal(s.apply(old).status, 'persisted');
+  assert.equal(notification(s, old.id, 'notification_flight_follow').status, 'review_required');
+  assert.equal(s.notifications.length, 0);
+});
+
+test('redacted webhook payloads remain review-only without storing the secret', () => {
+  const s = fixture(); s.activate(); enableNotifications(s);
+  const secret = 'https://example.test/secret-hook';
+  const op = s.operation('sendEnroutePositionReport', [{
+    text: 'Position', webhookUrl: secret
+  }], A, new Date().toISOString());
+  assert.equal(s.apply(op).status, 'persisted');
+  const item = notification(s, op.id, 'notification_enroute_chat');
+  assert.equal(item.status, 'review_required');
+  assert.match(item.detail, /redacted/);
+  assert.equal(JSON.stringify(s.table('OFFLINE_SYNC_REVIEW')).includes(secret), false);
+  assert.equal(s.notifications.length, 0);
+});
+
+test('post-flight and maintenance notifications have separate durable outcomes after flight commit', () => {
+  const s = fixture(); s.activate(); enableNotifications(s);
+  const op = s.operation('recordDebriefLog', [s.debrief()], A, new Date().toISOString());
+  const result = s.apply(op);
+  assert.equal(result.status, 'persisted', result.error);
+  const record = clone(s.table('LOG_Flights'));
+  const post = { operationId: op.id, key: 'notification_postflight_email' };
+  const maintenance = { operationId: op.id, key: 'notification_maintenance_email' };
+  assert.equal(notification(s, op.id, post.key).status, 'pending');
+  assert.equal(notification(s, op.id, maintenance.key).status, 'pending');
+  assert.equal(s.context._offlineNotificationDeliver_(s.ss, s.actor, post).status, 'accepted');
+  assert.equal(s.context._offlineNotificationDeliver_(s.ss, s.actor, maintenance).status, 'accepted');
+  assert.equal(s.notifications.length, 2);
+  assert.equal(s.notifications[0], 'post-flight');
+  assert.match(s.notifications[1][0].body, /Recorded event time \(UTC\):/);
+  assert.deepEqual(s.table('LOG_Flights'), record);
+  assert.equal(s.apply(op).duplicate, true);
+  assert.equal(s.context._offlineNotificationDeliver_(s.ss, s.actor, maintenance).status, 'accepted');
+  assert.equal(s.notifications.length, 2);
+});
+
+test('maintenance reconciliation enables only an eligible new notification and never historical delivery', () => {
+  for (const scenario of ['enabled', 'disabled', 'legacy']) {
+    const s = fixture(); s.activate();
+    if (scenario !== 'disabled') enableNotifications(s);
+    s.remove('LOG_Audit');
+    const op = s.operation('recordDebriefLog', [s.debrief()], A, new Date().toISOString());
+    assert.equal(s.apply(op).status, 'persisted');
+    assert.equal(notification(s, op.id, 'notification_maintenance_email').status, 'review_required');
+    const row = s.table('OFFLINE_SYNC_REVIEW').find(entry => entry[0] === op.id);
+    if (scenario === 'legacy') {
+      const state = JSON.parse(row[8]);
+      delete state.notificationPlanVersion;
+      row[8] = JSON.stringify(state);
+    }
+    if (scenario === 'disabled') enableNotifications(s);
+    s.ss.insertSheet('LOG_Audit').appendRow(['Timestamp', 'Actor', 'Aircraft', 'Action', 'Old', 'New', 'Note']);
+    assert.equal(s.reconcile(op.id).status, 'completed');
+    const item = notification(s, op.id, 'notification_maintenance_email');
+    assert.equal(item.status, scenario === 'enabled' ? 'pending' : 'review_required', scenario);
+    assert.equal(s.notifications.length, 0);
+    const auditRows = s.table('LOG_Audit').length;
+    assert.equal(s.reconcile(op.id).status, 'completed');
+    assert.equal(s.table('LOG_Audit').length, auditRows);
+    assert.equal(notification(s, op.id, 'notification_maintenance_email').status, item.status);
+  }
+});
+
+test('flight-follow and Chat reuse configured destinations and label the original event time', () => {
+  const s = fixture(); s.activate(); enableNotifications(s);
+  s.context.FF_RECIPIENTS_ = ['fallback@example.test'];
+  s.add('SCHED_Config', [['CONFIG_KEY', 'CONFIG_VALUE', 'ACTIVE'],
+    ['FLIGHT_FOLLOW_RECIPIENTS', 'one@example.test,two@example.test', true]]);
+  s.properties.GOOGLE_CHAT_WEBHOOK_URL = 'https://example.test/fixture-chat';
+  const requests = [];
+  s.context.UrlFetchApp = { fetch: (url, options) => {
+    requests.push({ url, options });
+    return { getResponseCode: () => 200 };
+  } };
+  const eventAt = new Date(Date.now() - 3 * 3600000).toISOString();
+  const ff = s.operation('sendFlightFollowMessage', [{ flightLegId: A, reg: 'PT-TEST', sender: 'AutoLog',
+    text: 'Fixture airborne', eventAt }], A, new Date().toISOString());
+  assert.equal(s.apply(ff).status, 'persisted');
+  assert.equal(s.context._offlineNotificationDeliver_(s.ss, s.actor, {
+    operationId: ff.id, key: 'notification_flight_follow'
+  }).status, 'accepted');
+  assert.equal(s.notifications[0][0].to, 'one@example.test,two@example.test');
+  assert.match(s.notifications[0][0].body, new RegExp(eventAt));
+  const position = s.operation('sendEnroutePositionReport', [{ flightLegId: A,
+    missionId, text: 'Fixture position' }], A, new Date().toISOString());
+  assert.equal(s.apply(position).status, 'persisted');
+  assert.equal(s.context._offlineNotificationDeliver_(s.ss, s.actor, {
+    operationId: position.id, key: 'notification_enroute_chat'
+  }).status, 'accepted');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, 'https://example.test/fixture-chat');
+  assert.match(JSON.parse(requests[0].options.payload).text, /Recorded event time \(UTC\):/);
+  assert.ok(s.opened.every(id => id === 'development-only'));
+});
+
+test('offline post-flight email uses the configured spreadsheet and both crew plus extra recipients', () => {
+  const s = fixture(); s.activate(); enableNotifications(s);
+  s.context.ScriptApp = { getService: () => ({ getUrl: () => 'https://example.test/flight' }) };
+  s.context.getToolsFlightDetailReport = (payload, context) => {
+    assert.equal(context.ss, s.ss);
+    return { success: true, flightId: A, summary: { pilot: 'Test Pilot', copilot: 'Test Student' } };
+  };
+  s.context._toolsDutyReadConfigMap_ = spreadsheet => {
+    assert.equal(spreadsheet, s.ss);
+    return { POSTFLIGHT_EMAIL_EXTRA_RECIPIENTS: 'extra@example.test,pilot@example.test' };
+  };
+  s.context._sendPostFlightReportToStudent_ = s.sendPostFlight;
+  const op = s.operation('recordDebriefLog', [s.debrief()], A, new Date().toISOString());
+  assert.equal(s.apply(op).status, 'persisted');
+  assert.equal(s.context._offlineNotificationDeliver_(s.ss, s.actor, {
+    operationId: op.id, key: 'notification_postflight_email'
+  }).status, 'accepted');
+  assert.deepEqual(s.notifications[0][0].to.split(',').sort(),
+    ['extra@example.test', 'pilot@example.test', 'student@example.test']);
+  assert.match(s.notifications[0][0].body, /Recorded event time \(UTC\):/);
+});
+
+test('lost ledger acknowledgement and modified receipt evidence never resend a notification', () => {
+  const s = fixture(); s.activate(); enableNotifications(s);
+  const op = s.operation('sendDispatchEmail', [{
+    emails: ['ops@example.test'], subject: 'Release', message: 'Fixture'
+  }], A, new Date().toISOString());
+  assert.equal(s.apply(op).status, 'persisted');
+  const req = { operationId: op.id, key: 'notification_dispatch_email' };
+  let flushes = 0;
+  s.context.SpreadsheetApp.flush = () => { if (++flushes === 2) throw Error('lost ledger acknowledgement'); };
+  assert.throws(() => s.context._offlineNotificationDeliver_(s.ss, s.actor, req), /lost ledger acknowledgement/);
+  s.context.SpreadsheetApp.flush = () => {};
+  assert.equal(s.context._offlineNotificationDeliver_(s.ss, s.actor, req).status, 'accepted');
+  assert.equal(s.notifications.length, 1);
+  const tampered = s.operation('sendDispatchEmail', [{
+    emails: ['ops@example.test'], subject: 'Release', message: 'Original'
+  }], A, new Date().toISOString());
+  assert.equal(s.apply(tampered).status, 'persisted');
+  const receipt = s.table('OFFLINE_SYNC_REVIEW').find(row => row[0] === tampered.id);
+  receipt[9] = JSON.stringify([{ emails: ['other@example.test'], subject: 'Release', message: 'Modified' }]);
+  assert.equal(s.context._offlineNotificationDeliver_(s.ss, s.actor, {
+    operationId: tampered.id, key: 'notification_dispatch_email'
+  }).status, 'review_required');
+  assert.equal(s.notifications.length, 1);
+});
+
 test('changed backend sources and every generated PWA inline script pass parser-backed JavaScript checks', () => {
   const acorn = require('acorn');
   for (const file of ['Backend_Flight.js', 'Backend_Utils.js', 'Backend_Pilot.js', 'Backend_Other.js',
-    'Backend_OfflineSync.js', 'Backend_OfflineSyncAPI.js']) {
+    'Backend_OfflineSync.js', 'Backend_OfflineNotifications.js', 'Backend_OfflineSyncAPI.js']) {
     acorn.parse(fs.readFileSync(path.join(root, file), 'utf8'), { ecmaVersion: 'latest' });
   }
-  const pwa = path.join(root, '..', 'Flight_App_PWA');
+  const pwa = process.env.PWA_TEST_ROOT || path.join(root, '..', 'Flight_App_PWA');
   for (const file of ['flight-oauth-transport.js', 'service-worker.js']) {
     acorn.parse(fs.readFileSync(path.join(pwa, file), 'utf8'), { ecmaVersion: 'latest' });
   }

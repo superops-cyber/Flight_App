@@ -1,9 +1,10 @@
 function pwaOfflineSyncAPI(action, args) {
-  const reads = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'exportOfflineMissionPackage', 'reconcileFlightSyncOperation', 'recoverLegacyBriefingReceipt', 'reconcileFlightSyncEffects'];
+  const reads = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'exportOfflineMissionPackage', 'reconcileFlightSyncOperation', 'recoverLegacyBriefingReceipt', 'reconcileFlightSyncEffects', 'deliverFlightNotification', 'resolveFlightNotification'];
   if (!reads.includes(action) && action !== 'applyFlightSyncOperation') throw new Error('Unsupported offline synchronization action.');
   const expected = ['flightSyncReady', 'getFlightSyncReview'].includes(action) ? 0 : 1;
   if (!Array.isArray(args) || args.length !== expected) throw new Error('Invalid synchronization argument count.');
-  const { ss, actor } = action === 'applyFlightSyncOperation' ? _offlineSyncContext_() : _offlineSyncStaffContext_();
+  const { ss, actor } = ['applyFlightSyncOperation', 'deliverFlightNotification', 'resolveFlightNotification'].includes(action)
+    ? _offlineSyncContext_() : _offlineSyncStaffContext_();
   const actorKey = _offlineSyncDigest_([ss.getId(), actor.email]);
   if (action === 'exportOfflineMissionPackage') {
     const started = Date.now();
@@ -18,12 +19,16 @@ function pwaOfflineSyncAPI(action, args) {
   if (action === 'flightSyncReady') {
     const writesEnabled = PropertiesService.getScriptProperties().getProperty('ENABLE_OFFLINE_FLIGHT_SYNC') === '1';
     if (writesEnabled) _offlineSyncLedger_(ss);
-    return { authenticated: true, protocol: 1, actorKey, writesEnabled, backendVersion: 'offline-api-2026.12.30.2' };
+    return { authenticated: true, protocol: 1, actorKey, writesEnabled,
+      notificationsEnabled: writesEnabled && _offlineNotificationSettings_().enabled,
+      backendVersion: 'offline-api-2026.12.31.1' };
   }
   if (action === 'getFlightSyncBaseline') {
     return { ..._offlineSyncBaseline_(ss, actor, args[0]), actorKey };
   }
   if (action === 'getFlightSyncReview') return _offlineSyncReview_(ss, actor);
+  if (action === 'deliverFlightNotification') return _offlineNotificationDeliver_(ss, actor, args[0]);
+  if (action === 'resolveFlightNotification') return _offlineNotificationResolve_(ss, actor, args[0]);
   if (action === 'recoverLegacyBriefingReceipt') return _offlineSyncRecoverLegacyBriefing_(ss, actor, args[0]);
   if (action === 'reconcileFlightSyncEffects') return _offlineSyncReconcileEffects_(ss, actor, args[0]);
   if (args[0]?.actorKey !== actorKey) {

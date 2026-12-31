@@ -155,6 +155,7 @@ function doPost(e) {
       var payload = body.payload; // Payload can be anything
 
       const syncActions = ['flightSyncReady', 'getFlightSyncBaseline', 'applyFlightSyncOperation', 'getFlightSyncReview',
+        'deliverFlightNotification', 'resolveFlightNotification',
         'getFlightLogData', 'getFlightRouteData', 'initializeWB'];
       if (action === 'flightSyncConnectivityProbe') {
         output = { success: true, data: _offlineSyncConnectivityProbe_(body.args) };
@@ -170,6 +171,8 @@ function doPost(e) {
         } else if (action === 'applyFlightSyncOperation') result = _offlineSyncApply_(ss, actor, args[0]);
         else if (action === 'getFlightSyncBaseline') result = _offlineSyncBaseline_(ss, actor, args[0]);
         else if (action === 'getFlightSyncReview') result = _offlineSyncReview_(ss, actor);
+        else if (action === 'deliverFlightNotification') result = _offlineNotificationDeliver_(ss, actor, args[0]);
+        else if (action === 'resolveFlightNotification') result = _offlineNotificationResolve_(ss, actor, args[0]);
         else {
           _offlineSyncLeg_(ss, actor, args[0]);
           const readers = { getFlightLogData: _getFlightLogDataFromSpreadsheet_,

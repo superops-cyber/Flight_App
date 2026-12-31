@@ -781,7 +781,7 @@ function sendFlightFollowEvent(payload) {
   return { success: true, compact: compact, subject: subject };
 }
 
-function sendFlightFollowMessage(payload) {
+function sendFlightFollowMessage(payload, context) {
   // payload: { reg, missionId, flightLegId, route, sender, text }
   var body = (payload && typeof payload === 'object') ? payload : {};
   var reg = String(body.reg || '').trim().toUpperCase();
@@ -796,15 +796,15 @@ function sendFlightFollowMessage(payload) {
   var isAutoLogInbound = sender.toLowerCase() === 'autolog';
   var directionOverride = String(body.direction || '').trim().toUpperCase();
   if (directionOverride !== 'INBOUND' && directionOverride !== 'OUTBOUND') directionOverride = 'OUTBOUND';
-  var recipients = _flightFollowRecipientsList_();
+  var recipients = _flightFollowRecipientsList_(context && context.ss);
   if (!recipients.length) throw new Error('sendFlightFollowMessage: no configured recipients');
-  var outbound = isAutoLogInbound ? '' : _flightFollowOutboundRecipientForReg_(reg);
+  var outbound = isAutoLogInbound ? '' : _flightFollowOutboundRecipientForReg_(reg, context && context.ss);
   var toRecipients = outbound ? [outbound] : recipients;
   var ccRecipients = outbound ? recipients.filter(function(addr) {
     return String(addr || '').trim().toLowerCase() !== String(outbound || '').trim().toLowerCase();
   }) : [];
 
-  var now = new Date();
+  var now = context && context.at ? context.at : new Date();
   var zuluTime = Utilities.formatDate(now, 'UTC', 'HHmm') + 'Z';
   var localTime = Utilities.formatDate(now, 'America/Manaus', 'HH:mm');
   var subject = '[FF CHAT] ' + reg + ' ' + zuluTime + (route ? ' ' + route : '');
@@ -817,6 +817,7 @@ function sendFlightFollowMessage(payload) {
   if (missionId) lines.push('Mission  : ' + missionId);
   if (flightLegId) lines.push('Leg      : ' + flightLegId);
   if (route) lines.push('Route    : ' + route);
+  if (context && context.at) lines.push('Recorded event time (UTC): ' + now.toISOString() + ' (delayed offline notification)');
   lines.push('From     : ' + sender);
   lines.push('');
   lines.push(text);
@@ -826,11 +827,12 @@ function sendFlightFollowMessage(payload) {
     cc: ccRecipients.join(','),
     subject: subject,
     body: lines.join('\n'),
-    replyTo: _flightFollowPrimaryInbox_()
+    replyTo: _flightFollowPrimaryInbox_(context && context.ss)
   });
 
   // For AutoLog events we rely on Gmail sync (FF_SYNC) as the single message source
   // to avoid duplicate rows (FF_UI + FF_SYNC) for the same auto-generated event.
+  var storeWarning = '';
   if (!isAutoLogInbound) {
     try {
       _flightFollowAppendMessages_([{
@@ -844,8 +846,13 @@ function sendFlightFollowMessage(payload) {
         text: text,
         verified: false,
         source: 'FF_UI'
-      }]);
-    } catch (storeErr) {}
+      }], context && context.ss);
+    } catch (storeErr) {
+      if (context) {
+        storeWarning = 'Email was accepted, but the flight-follow message log could not be updated.';
+        console.warn('Offline flight-follow message log failed:', storeErr.message);
+      }
+    }
   }
 
   return {
@@ -853,7 +860,8 @@ function sendFlightFollowMessage(payload) {
     to: toRecipients,
     cc: ccRecipients,
     subject: subject,
-    timestamp: now.toISOString()
+    timestamp: now.toISOString(),
+    ...(storeWarning ? { warning: storeWarning } : {})
   };
 }
 
@@ -1804,13 +1812,13 @@ function setAirportFuelAvailability(icao, hasFuel) {
   }
 }
 
-function getToolsFlightDetailReport(payload) {
+function getToolsFlightDetailReport(payload, context) {
   try {
     var body = (payload && typeof payload === 'object') ? payload : {};
     var flightId = String(body.flightId || '').trim();
     if (!flightId) return { success: false, error: 'Flight ID is required.' };
 
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var ss = context && context.ss ? context.ss : SpreadsheetApp.getActiveSpreadsheet();
 
     var readSheet = function(name) {
       var sh = ss.getSheetByName(name);

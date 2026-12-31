@@ -3026,8 +3026,8 @@ function _flightFollowInferRegFromText_(text) {
   return m && m[0] ? String(m[0]).replace(/[^A-Z0-9]/g, '') : '';
 }
 
-function _flightFollowMessagesSheet_() {
-  var ss = _flightFollowSpreadsheet_();
+function _flightFollowMessagesSheet_(spreadsheet) {
+  var ss = spreadsheet || _flightFollowSpreadsheet_();
   var name = APP_SHEETS.FF_MESSAGES || 'DB_FF_Messages';
   var sheet = ss.getSheetByName(name);
   if (!sheet) {
@@ -3080,10 +3080,10 @@ function _flightFollowThreadRegMap_(sheet, maxRows) {
   return out;
 }
 
-function _flightFollowAppendMessages_(messages) {
+function _flightFollowAppendMessages_(messages, spreadsheet) {
   var rows = Array.isArray(messages) ? messages : [];
   if (!rows.length) return 0;
-  var sheet = _flightFollowMessagesSheet_();
+  var sheet = _flightFollowMessagesSheet_(spreadsheet);
   var nowIso = new Date().toISOString();
   var threadRegMap = _flightFollowThreadRegMap_(sheet, 2500);
   var values = rows.map(function(m) {
@@ -3143,13 +3143,13 @@ function _flightFollowOutboundRecipientList_() {
   return out;
 }
 
-function _flightFollowRecipientsList_() {
+function _flightFollowRecipientsList_(spreadsheet) {
   var fallback = (FF_RECIPIENTS_ || []).map(function(v) {
     return String(v || '').trim().toLowerCase();
   }).filter(Boolean);
 
   try {
-    var ss = _flightFollowSpreadsheet_();
+    var ss = spreadsheet || _flightFollowSpreadsheet_();
     var sheet = ss.getSheetByName(APP_SHEETS.SCHED_CONFIG || 'SCHED_Config');
     if (!sheet) return fallback;
     var cfg = _schedulerReadConfigMap_(sheet);
@@ -3172,16 +3172,16 @@ function _flightFollowRecipientsList_() {
   }
 }
 
-function _flightFollowPrimaryInbox_() {
-  var list = _flightFollowRecipientsList_();
+function _flightFollowPrimaryInbox_(spreadsheet) {
+  var list = _flightFollowRecipientsList_(spreadsheet);
   return list.length ? list[0] : 'acompanhamento@asasdesocorro.org.br';
 }
 
-function _flightFollowOutboundRecipientForReg_(reg) {
+function _flightFollowOutboundRecipientForReg_(reg, spreadsheet) {
   var regNorm = String(reg || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (!regNorm) return '';
   try {
-    var ss = _flightFollowSpreadsheet_();
+    var ss = spreadsheet || _flightFollowSpreadsheet_();
     var sheet = ss.getSheetByName(APP_SHEETS.SCHED_CONFIG || 'SCHED_Config');
     if (!sheet) return '';
     var cfg = _schedulerReadConfigMap_(sheet);
@@ -4161,12 +4161,12 @@ function _postFlightBuildStudentEmailBody_(report, externalLink) {
   return lines.join('\n');
 }
 
-function _sendPostFlightReportToStudent_(ss, flightLegId, payload, trainingDebrief) {
+function _sendPostFlightReportToStudent_(ss, flightLegId, payload, trainingDebrief, context) {
   try {
     var appUrl = String(ScriptApp.getService().getUrl() || '').replace(/\/$/, '');
     var externalLink = appUrl ? (appUrl + '?view=flightreport&flightId=' + encodeURIComponent(String(flightLegId || ''))) : '';
 
-    var report = getToolsFlightDetailReport({ flightId: flightLegId });
+    var report = getToolsFlightDetailReport({ flightId: flightLegId }, context && { ss: ss });
     if (!report || !report.success) {
       return {
         sent: false,
@@ -4177,8 +4177,9 @@ function _sendPostFlightReportToStudent_(ss, flightLegId, payload, trainingDebri
 
     var cfg = {};
     try {
-      cfg = _toolsDutyReadConfigMap_();
+      cfg = _toolsDutyReadConfigMap_(context && ss);
     } catch (cfgErr) {
+      if (context) throw cfgErr;
       cfg = _toolsDutyConfigDefaults_();
     }
 
@@ -4213,6 +4214,8 @@ function _sendPostFlightReportToStudent_(ss, flightLegId, payload, trainingDebri
 
     var subject = '[Pos-Voo] Relatorio do voo ' + String(flightLegId || '');
     var body = _postFlightBuildStudentEmailBody_(report, externalLink);
+    if (context && context.at) body = 'Recorded event time (UTC): ' + context.at.toISOString() +
+      ' (delayed offline notification)\n\n' + body;
     MailApp.sendEmail({
       to: recipients.join(','),
       subject: subject,
@@ -4857,26 +4860,33 @@ function _toolsAddDebriefSquawksToAircraft_(opts, context) {
       );
     });
 
-    if (!(context && context.suppressNotifications)) MailApp.sendEmail({
-      to: 'tecnico.mx@asasdesocorro.org.br',
-      subject: '[NEW DISCREPANCY] ' + aircraftReg + ' (' + addedItems.length + ' from debrief)',
-      body: [
-        'New discrepancies were reported from debrief.',
-        '',
-        'Aircraft: ' + aircraftReg,
-        'Reporter: ' + (String(body.reportedBy || 'Pilot').trim() || 'Pilot'),
-        'Date: ' + reportDate,
-        body.sourceFlightLegId ? ('Flight Leg: ' + body.sourceFlightLegId) : '',
-        '',
-        'Items:',
-        addedItems.map(function(item) { return '- ' + item.id + ': ' + item.description; }).join('\n')
-      ].filter(Boolean).join('\n')
-    });
+    if (!(context && context.suppressNotifications)) {
+      _toolsSendDebriefDiscrepancyEmail_(aircraftReg, body, reportDate, addedItems);
+    }
 
     return { added: addedItems.length, ids: addedItems.map(function(i) { return i.id; }) };
   } catch (e) {
     return { added: 0, ids: [], error: e && e.message ? e.message : String(e) };
   }
+}
+
+function _toolsSendDebriefDiscrepancyEmail_(aircraftReg, body, reportDate, items, eventAt) {
+  MailApp.sendEmail({
+    to: 'tecnico.mx@asasdesocorro.org.br',
+    subject: '[NEW DISCREPANCY] ' + aircraftReg + ' (' + items.length + ' from debrief)',
+    body: [
+      'New discrepancies were reported from debrief.',
+      eventAt ? 'Recorded event time (UTC): ' + eventAt + ' (delayed offline notification)' : '',
+      '',
+      'Aircraft: ' + aircraftReg,
+      'Reporter: ' + (String(body.reportedBy || 'Pilot').trim() || 'Pilot'),
+      'Date: ' + reportDate,
+      body.sourceFlightLegId ? ('Flight Leg: ' + body.sourceFlightLegId) : '',
+      '',
+      'Items:',
+      items.map(function(item) { return '- ' + item.id + ': ' + item.description; }).join('\n')
+    ].filter(Boolean).join('\n')
+  });
 }
 
 function _mxEnsureFrameworkSheets_() {
