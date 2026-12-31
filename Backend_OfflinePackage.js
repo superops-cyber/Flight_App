@@ -127,6 +127,8 @@ console.log('Matching staff active status: ' +
     [APP_SHEETS.WAYPOINTS, ['WP_ID', 'LATITUDE', 'LONGITUDE']],
     [APP_SHEETS.PASSENGERS, ['PASSENGER_NAME', 'WEIGHT_KG|WEIGHT_KGS']],
     [APP_SHEETS.CHECKS, ['PILOT_NAME|PILOT', 'AUTH_DESTINATIONS|AUTHORIZED_DESTINATIONS|DESTINATIONS|DESTINATION|AUTH_DESTINATION|ICAO|AIRPORT_ICAO|DESTINATION_ICAO']],
+    [APP_SHEETS.PILOT_AUTHORIZATIONS || 'DB_Pilot_Authorizations',
+      ['PILOT_NAME|PILOT', 'AIRCRAFT_TYPE|AIRCRAFT', 'ROLE', 'STATUS', 'EXPIRY_DATE|VALID_UNTIL']],
     [APP_SHEETS.FUNDS, ['NAME|FUND_NAME', 'CURRENT_BALANCE']],
     [APP_SHEETS.SYLLABUS, ['TRAINING_CODE', 'REQUIRED_HOURS', 'REQUIRED_FUEL']],
     [APP_SHEETS.FUEL_CACHES, ['ICAO', 'CURRENT_QTY', 'FUEL_TYPE']],
@@ -187,6 +189,7 @@ console.log('Matching staff active status: ' +
     }
   }
 
+  var referenceIssues = issues.slice();
   var pack = {
     kind: 'flightapp.offline-package',
     schemaVersion: 1,
@@ -207,10 +210,16 @@ console.log('Matching staff active status: ' +
     references: {
       startup: startup, operationalSettings: settings,
       aircraftRecords: Object.create(null), airframeStations: Object.create(null),
+      airportRecords: tables[APP_SHEETS.AIRPORTS] ? tables[APP_SHEETS.AIRPORTS].objects : [],
+      pilotAircraftAuthorizations: tables[APP_SHEETS.PILOT_AUTHORIZATIONS || 'DB_Pilot_Authorizations']
+        ? tables[APP_SHEETS.PILOT_AUTHORIZATIONS || 'DB_Pilot_Authorizations'].objects.map(function(row) {
+          return { pilotName: row.PILOT_NAME || row.PILOT || '', aircraftType: row.AIRCRAFT_TYPE || row.AIRCRAFT || '',
+            role: row.ROLE || '', status: row.STATUS || '', expiryDate: row.EXPIRY_DATE || row.VALID_UNTIL || '' };
+        }) : [],
       envelopes: Object.create(null), wbConfigurations: Object.create(null),
       performanceSetups: Object.create(null), performanceReferences: Object.create(null)
     },
-    completeness: { ready: false, eligibleCount: candidates.length, missionResults: [], errors: issues },
+    completeness: { ready: false, referenceReady: false, referenceErrors: referenceIssues, eligibleCount: candidates.length, missionResults: [], errors: issues },
     limitations: ['Application assets, live tracking, remote charts, photos and map tiles are not embedded in this JSON file.']
   };
   var refs = pack.references;
@@ -219,16 +228,9 @@ console.log('Matching staff active status: ' +
   var envelopeErrors = Object.create(null);
   var performance = null;
   if (startup) {
-    var crewNames = Object.create(null);
-    var aircraftRegs = Object.create(null);
     var passengerNames = Object.create(null);
     candidates.forEach(function(id) {
       groups[id].forEach(function(row) {
-        aircraftRegs[String(row[DISPATCH_COL.AIRCRAFT] || '').trim().toUpperCase()] = true;
-        [row[DISPATCH_COL.PILOT], row[DISPATCH_COL.COPILOT]].forEach(function(crew) {
-          var record = _toolsFindStaffByEmailOrId_(staffRows, String(crew || ''), '');
-          crewNames[String(record && record.staffName || crew || '').trim().toUpperCase()] = true;
-        });
         try {
           var raw = JSON.parse(String(row[DISPATCH_COL.RAW_DATA] || '{}'));
           var leg = Array.isArray(raw.legs) ? raw.legs[0] : raw;
@@ -238,21 +240,86 @@ console.log('Matching staff active status: ' +
         }
       });
     });
-    startup.aircraft = startup.aircraft.filter(function(aircraft) { return !!aircraftRegs[String(aircraft.reg).toUpperCase()]; });
-    startup.pilots = startup.pilots.filter(function(pilot) { return !!crewNames[String(pilot.name).toUpperCase()]; });
     startup.passengers = startup.passengers.filter(function(pax) { return !!passengerNames[String(pax.name).toUpperCase()]; });
-    Object.keys(startup.pilotDestinationChecks).forEach(function(name) {
-      if (!crewNames[String(name).toUpperCase()]) delete startup.pilotDestinationChecks[name];
-    });
     tables[APP_SHEETS.AIRCRAFT].objects.forEach(function(row) {
       var reg = String(row.REGISTRATION || '').trim().toUpperCase();
-      if (aircraftRegs[reg]) refs.aircraftRecords[reg] = row;
+      if (reg) refs.aircraftRecords[reg] = row;
     });
     performance = {
       baseRows: tables.Aircraft_Roll_Numbers.objects,
       perfRows: tables.Performance_Multipliers.objects
     };
     refs.performanceReferences.global = performance;
+    var referenceErrors = pack.completeness.referenceErrors;
+    if (!startup.aircraft.length) referenceErrors.push('No aircraft references available.');
+    if (!startup.pilots.length) referenceErrors.push('No crew references available.');
+    if (!startup.airports.some(function(airport) {
+      return String(airport.icao || '').trim() && _offlinePackageCoordinatesValid_(airport.lat, airport.lon);
+    })) referenceErrors.push('No airport references with valid coordinates available.');
+    if (!refs.airportRecords.some(function(row) {
+      return String(row.ICAO || '').trim() && String(row.RWY_IDENT || row.RWY || row.RUNWAY || row.RUNWAY_DESIGNATOR || '').trim() &&
+        _offlinePackagePositive_(row.LENGTH_OFFICIAL || row.LENGTH_METERS || row.LENGTH_M) &&
+        String(row.SURFACE_ACTUAL || row.SURFACE_OFFICIAL || row.SURFACE || '').trim();
+    })) referenceErrors.push('No usable runway references available.');
+    startup.aircraft.forEach(function(aircraft) {
+      var reg = String(aircraft.reg || '').trim().toUpperCase();
+      if (!reg || !refs.aircraftRecords[reg]) referenceErrors.push('Aircraft source record unavailable: ' + reg);
+    });
+    Object.keys(refs.aircraftRecords).forEach(function(reg) {
+      var aircraft = refs.aircraftRecords[reg];
+      var type = String(aircraft.AIRCRAFT_TYPE || '').trim().toUpperCase();
+      if (!type || !_offlinePackagePositive_(aircraft.EMPTY_WEIGHT) ||
+          !_offlinePackageFinite_(aircraft.EMPTY_ARM) || !_offlinePackagePositive_(aircraft.MTOW) ||
+          !_offlinePackageFinite_(aircraft.CURRENT_TACH) ||
+          !/^(SERVICEABLE|GROUNDED)$/.test(String(aircraft.TECH_STATUS || '').trim().toUpperCase())) {
+        referenceErrors.push('Missing aircraft reference: ' + reg);
+      }
+      if (!type) return;
+      if (!refs.airframeStations[type]) refs.airframeStations[type] = tables[APP_SHEETS.AIRFRAMES].objects.filter(function(row) {
+        return String(row.AIRCRAFT_TYPE || '').trim().toUpperCase() === type;
+      });
+      if (!refs.airframeStations[type].length || !refs.airframeStations[type].every(function(row) {
+        return _offlinePackageFinite_(row.ARM);
+      })) referenceErrors.push('Missing airframe stations: ' + type);
+      ['PILOT|FRONT|FWD', 'MID|MIDDLE|ROW2|PASS', 'AFT|REAR|ROW3', 'CARGO|BAG|FREIGHT', 'FUEL|TANK'].forEach(function(pattern) {
+        if (!refs.airframeStations[type].some(function(row) {
+          return new RegExp(pattern).test(String(row.STATION_NAME || '').toUpperCase());
+        })) referenceErrors.push('Missing airframe station ' + pattern + ': ' + type);
+      });
+      if (!refs.envelopes[type] && !envelopeErrors[type]) {
+        try {
+          var envelope = _getWbEnvelopeFromSpreadsheet_(ss, reg);
+          if (!_offlinePackageEnvelopeValid_(envelope.envelopeData)) throw new Error('Invalid CG polygon');
+          refs.envelopes[type] = envelope.envelopeData;
+        } catch (error) { envelopeErrors[type] = error.message; }
+      }
+      if (!refs.envelopes[type]) referenceErrors.push('Missing envelope ' + type + ': ' + envelopeErrors[type]);
+      if (!performance.baseRows.some(function(row) {
+        return _perfAircraftTypeKey_(row.AIRCRAFT_TYPE) === _perfAircraftTypeKey_(type) &&
+          _offlinePackagePositive_(_perfValue(row, ['WEIGHT_KG', 'WEIGHT'], '')) &&
+          _offlinePackagePositive_(_perfValue(row, ['TO_ROLL_M', 'TO_ROLL'], '')) &&
+          _offlinePackagePositive_(_perfValue(row, ['LDG_ROLL_M', 'LDG_ROLL'], ''));
+      })) referenceErrors.push('Missing aircraft performance: ' + type);
+    });
+    [
+      [['DA_FT', 'DA'], ['TO_MULTIPLIER', 'LDG_MULTIPLIER']],
+      [['WIND_KTS', 'WIND'], ['TAKEOFF_HEAD', 'TAKEOFF_TAIL', 'LANDING_HEAD', 'LANDING_TAIL']],
+      [['FLAP_SETTING'], ['FLAP_FACTOR']],
+      [['SLOPE'], ['TAKEOFF_UP', 'TAKEOFF_DOWN', 'LANDING_UP', 'LANDING_DOWN']]
+    ].forEach(function(group) {
+      group[1].forEach(function(column) {
+        if (!performance.perfRows.some(function(row) {
+          return _offlinePackageFinite_(_perfValue(row, group[0], '')) && _offlinePackagePositive_(row[column]);
+        })) referenceErrors.push('Missing performance reference: ' + column);
+      });
+    });
+    if (!performance.perfRows.some(function(row) {
+      return _offlinePackagePositive_(row.HUMIDITY_FACTOR) && String(row.HUMIDITY || '').trim();
+    })) referenceErrors.push('Missing humidity performance reference.');
+    if (!performance.perfRows.some(function(row) {
+      return String(row.SURFACE || '').trim() && ['TAKEOFF_DRY', 'TAKEOFF_WET', 'LANDING_DRY', 'LANDING_WET']
+        .every(function(column) { return _offlinePackagePositive_(row[column]); });
+    })) referenceErrors.push('Missing runway surface performance references.');
   }
 
   candidates.forEach(function(id) {
@@ -502,7 +569,9 @@ console.log('Matching staff active status: ' +
   Object.keys(tables).forEach(function(name) {
     var current = ss.getSheetByName(name);
     if (!current || JSON.stringify(current.getDataRange().getValues()) !== tables[name].snapshot) {
-      pack.completeness.errors.push('Source changed during export: ' + name + '. Download again.');
+      var sourceError = 'Source changed during export: ' + name + '. Download again.';
+      pack.completeness.errors.push(sourceError);
+      if (name !== APP_SHEETS.DISPATCH) pack.completeness.referenceErrors.push(sourceError);
       pack.dispatchInventoryAuthoritative = false;
     }
   });
@@ -512,9 +581,9 @@ console.log('Matching staff active status: ' +
       result.missing = Array.from(new Set(result.missing.concat(pack.completeness.errors)));
     });
   }
-  pack.completeness.ready = candidates.length > 0 && !pack.completeness.errors.length
-    && pack.completeness.missionResults.every(function(result) { return result.ready; });
-  if (!candidates.length) pack.completeness.errors.push('No eligible unfinished missions in the selected window.');
+  pack.completeness.referenceReady = !!startup && !pack.completeness.referenceErrors.length;
+  pack.completeness.ready = pack.completeness.referenceReady && !pack.completeness.errors.length &&
+    pack.completeness.missionResults.every(function(result) { return result.ready; });
   pack.sourceRevision = _offlinePackageDigest_(Object.keys(tables).map(function(name) { return [name, tables[name].snapshot]; }));
   return _offlinePackageJsonSafe_(pack);
 }

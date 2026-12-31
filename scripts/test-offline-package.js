@@ -63,6 +63,9 @@ function fixture(count = 2) {
   table('DB_Waypoints', ['WP_ID', 'LATITUDE', 'LONGITUDE', 'TYPE'], [{ WP_ID: 'FIX', LATITUDE: -23.5, LONGITUDE: -45.5, TYPE: 'FIX' }]);
   table('DB_Passengers', ['PASSENGER_NAME', 'WEIGHT_KG'], [{ PASSENGER_NAME: 'Passenger', WEIGHT_KG: 70 }]);
   table('DB_Checks', ['PILOT_NAME', 'AUTH_DESTINATIONS'], [{ PILOT_NAME: 'Test Pilot', AUTH_DESTINATIONS: 'SBGR,SBRJ' }]);
+  table('DB_Pilot_Authorizations', ['PILOT_NAME', 'AIRCRAFT_TYPE', 'ROLE', 'STATUS', 'EXPIRY_DATE'], [
+    { PILOT_NAME: 'Test Pilot', AIRCRAFT_TYPE: 'C172', ROLE: 'Operational', STATUS: 'ACTIVE', EXPIRY_DATE: '2027-01-01' }
+  ]);
   table('DB_Funds', ['NAME', 'CURRENT_BALANCE'], [{ NAME: 'General', CURRENT_BALANCE: 0 }]);
   table('Ref_Syllabus', ['TRAINING_CODE', 'REQUIRED_HOURS', 'REQUIRED_FUEL']);
   table('DB_Fuel_Caches', ['ICAO', 'LOCATION_NAME', 'CURRENT_QTY', 'FUEL_TYPE'], [{
@@ -286,6 +289,8 @@ test('real readers export all missions and legs beyond the dashboard limit, with
   assert.equal(pack.missions.length, 18);
   assert.ok(pack.missions.every(mission => Object.keys(mission.legs).length === 2));
   assert.equal(Object.keys(pack.references.aircraftRecords).length, 2);
+  assert.equal(pack.references.pilotAircraftAuthorizations[0].aircraftType, 'C172');
+  assert.ok(pack.references.airportRecords.length);
   assert.equal(Object.keys(pack.references.envelopes).length, 2);
   assert.equal(Object.keys(pack.references.performanceSetups).length, 4);
   assert.equal(Object.keys(pack.references.performanceReferences).length, 1);
@@ -485,11 +490,44 @@ test('flight-log baselines and Date values are exported as JSON-safe data', () =
   assert.deepEqual(h.writes, []);
 });
 
-test('empty authorized collection is not reported ready', () => {
+test('empty authorized collection remains ready when references are complete', () => {
   const h = harness(fixture(0));
   const pack = h.export(7);
-  assert.equal(pack.completeness.ready, false);
-  assert.match(pack.completeness.errors.join(';'), /No eligible unfinished missions/);
+  assert.equal(pack.completeness.ready, true, JSON.stringify(pack.completeness));
+  assert.equal(pack.completeness.referenceReady, true);
+  assert.equal(pack.missions.length, 0);
+  assert.deepEqual(Object.keys(pack.references.envelopes).sort(), ['C172', 'C206']);
+  assert.deepEqual(h.writes, []);
+});
+
+test('zero-mission packages with damaged independent references are not ready', () => {
+  for (const damage of [
+    tables => { tables.REF_Airframes.length = 1; },
+    tables => { tables.DB_Aircraft[1][tables.DB_Aircraft[0].indexOf('CURRENT_TACH')] = ''; },
+    tables => { tables.DB_Airports.slice(1).forEach(row => { row[tables.DB_Airports[0].indexOf('RWY_IDENT')] = ''; }); },
+    tables => { tables.Performance_Multipliers.slice(1).forEach(row => { row[tables.Performance_Multipliers[0].indexOf('HUMIDITY_FACTOR')] = ''; }); }
+  ]) {
+    const tables = fixture(0);
+    damage(tables);
+    const h = harness(tables);
+    const pack = h.export(7);
+    assert.equal(pack.completeness.referenceReady, false, JSON.stringify(pack.completeness));
+    assert.equal(pack.completeness.ready, false);
+    assert.deepEqual(h.writes, []);
+  }
+});
+
+test('reference aircraft and crew are not filtered by scheduled missions', () => {
+  const tables = fixture(0);
+  const headers = tables.DB_Pilots[0];
+  const instructor = { NAME: 'Test Instructor', EMAIL: 'instructor@example.org', STAFF_ID: 'P2',
+    ACTIVE: 'Y', PRIMARY_ROLE: 'PILOT', WEIGHT_KGS: 72, MEDICAL_EXPIRY: '2027-01-01' };
+  tables.DB_Pilots.push(headers.map(header => instructor[header] ?? ''));
+  const h = harness(tables);
+  const pack = h.export(7);
+  assert.deepEqual(Array.from(pack.references.startup.aircraft, aircraft => aircraft.reg).sort(), ['PT-ONE', 'PT-TWO']);
+  assert.deepEqual(Array.from(pack.references.startup.pilots, pilot => pilot.name).sort(), ['Test Instructor', 'Test Pilot']);
+  assert.equal(Object.keys(pack.references.aircraftRecords).length, 2);
   assert.deepEqual(h.writes, []);
 });
 
@@ -753,6 +791,7 @@ test('creation identities export beyond the window, survive source edits and fai
   tables.DB_Dispatch[1][9] = JSON.stringify({ missionCreationId: crypto.randomUUID() });
   const inconsistent = h.export(7);
   assert.equal(inconsistent.completeness.ready, false);
+  assert.equal(inconsistent.completeness.referenceReady, true);
   assert.match(inconsistent.completeness.errors.join(' '), /Inconsistent mission creation identity/);
   assert.deepEqual(h.writes, []);
 });

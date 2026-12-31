@@ -70,6 +70,26 @@ npm run release:deploy:legacy
 
 ## Offline sync development spreadsheet
 
+### Reference-data review build
+
+The prepared reference-data builds are `flightdeck-2026.12.31.2`,
+`flightdeck-shell-v22` and `offline-api-2026.12.31.2`. A verified package can
+contain no scheduled missions; reference completeness and mission-specific
+checks remain separate. The export reads aircraft and crew references without
+filtering them by scheduled missions. It includes aircraft records, stations,
+CG envelopes, airport records, performance tables and pilot authorizations.
+Missing required references are reported rather than silently treated as
+ready. A reference-only refresh does not remove or rebind queued operations.
+
+Offline Flight retains the existing pilot acknowledgements. Local-to-server
+identity mapping for a newly created offline flight is not part of this build;
+do not treat a locally queued draft as synchronized. Scheduled-flight approval
+and aircraft checks are unchanged. Raw station and performance reference tables
+are cached, but a reference-only package does not create per-flight W&B payloads
+or airport/type performance setups. A new local flight without a previously
+verified W&B configuration is blocked from initializing W&B rather than using
+estimated station arms.
+
 ### Phase 4B: offline communications (review build)
 
 The review builds are `flightdeck-2026.12.31.1`, `flightdeck-shell-v21`
