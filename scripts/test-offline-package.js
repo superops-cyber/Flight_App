@@ -512,6 +512,23 @@ test('empty authorized collection remains ready when references are complete', (
   assert.deepEqual(h.writes, []);
 });
 
+test('zero-mission package includes all passenger fields without inventing weights', () => {
+  const tables = fixture(0);
+  tables.DB_Passengers = [
+    ['PASSENGER_NAME', 'ID_TYPE', 'ID_NUMBER_CPF_PASSPORT', 'DOB', 'WEIGHT_KG', 'PHONE'],
+    ['Maria', 'CPF', '123456', '1990-01-02', 67, '123'],
+    ['Maria', 'CPF', '987654', '1991-02-03', '', '456']
+  ];
+  const pack = harness(tables).export(7);
+  assert.equal(pack.completeness.referenceReady, true);
+  assert.equal(pack.missions.length, 0);
+  assert.equal(pack.references.passengerRecords.length, 2);
+  assert.equal(pack.references.passengerRecords[1].ID_NUMBER_CPF_PASSPORT, '987654');
+  assert.equal(pack.references.startup.passengers[0].weight, 67);
+  assert.equal(pack.references.startup.passengers[1].weight, null);
+  assert.equal(pack.references.startup.passengers[1].phone, '456');
+});
+
 test('zero-mission packages with damaged independent references are not ready', () => {
   for (const damage of [
     tables => { tables.REF_Airframes.length = 1; },

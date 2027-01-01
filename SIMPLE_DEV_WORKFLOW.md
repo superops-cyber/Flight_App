@@ -72,8 +72,8 @@ npm run release:deploy:legacy
 
 ### Reference-data review build
 
-The prepared reference-data builds are `flightdeck-2027.01.01.1`,
-`flightdeck-shell-v28` and `offline-api-2027.01.01.1`. A verified package can
+The prepared reference-data builds are `flightdeck-2027.01.01.2`,
+`flightdeck-shell-v29` and `offline-api-2027.01.01.2`. A verified package can
 contain no scheduled missions; reference completeness and mission-specific
 checks remain separate. The export reads aircraft and crew references without
 filtering them by scheduled missions. It includes aircraft records, stations,
@@ -210,7 +210,7 @@ are explicitly approved. The property is disabled by default and independent of
 `ENABLE_OFFLINE_FLIGHT_SYNC`. The configured development spreadsheet must have
 the existing `OFFLINE_SYNC_REVIEW` receipt ledger and Sheets API access.
 
-Waypoint and water-runway operations are stored in the separate
+Waypoint, water-runway and passenger operations are stored in the separate
 `mba_tool_sync_v1` local queue, bound to the authenticated spreadsheet and
 account. The PWA sends the original operation automatically after authentication
 when the backend advertises the tool capability and enables its switch. It
@@ -223,6 +223,22 @@ queue does not coordinate concurrent read-modify-write operations across tabs.
 The older `build_offline.py` generator does not include the current PWA OAuth
 and tool-queue architecture; use the reviewed PWA repository, not that legacy
 output, for this functionality.
+
+The Tab 1 reference package includes the complete passenger spreadsheet,
+including identification numbers, contact details and other personal data,
+even when no missions are scheduled. This is intentionally broader than the
+flight dropdown. The package and queued registrations remain on the device;
+account binding prevents normal cross-account replay and selection but does not
+encrypt local storage or protect against someone with access to the browser
+profile. Use an appropriately managed device and comply with applicable LGPD
+retention, access and removal requirements. A passenger registration is
+available locally while pending, failed or under review, and is marked
+accordingly. Completed offline flights referencing it wait for its verified
+receipt. Legacy outbox entries are not converted. Existing flight manifests
+identify passengers by name and cannot accommodate two passengers with the
+same name on one flight; matching names alone are not considered duplicate
+registrations. Missing or invalid weights are not replaced with estimates,
+and W&B weight verification remains required.
 
 When no ICAO is supplied for a water runway, the existing `W-` name convention
 is also used as its internal airport lookup code. A code collision with a

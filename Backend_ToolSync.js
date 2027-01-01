@@ -1,6 +1,6 @@
 function _toolSyncOperation_(ss, actor, op, verifyOnly) {
   const reject = (status, error) => ({ status, error });
-  const handlers = { addWaypointToDatabase, addWaterRunwayToDatabase };
+  const handlers = { addWaypointToDatabase, addWaterRunwayToDatabase, savePassengerToDB };
   if (!op || !/^[a-zA-Z0-9_-]{16,100}$/.test(op.id || '') ||
       !Object.prototype.hasOwnProperty.call(handlers, op.method) || op.flightLegId !== '' ||
       op.missionCreationId || !Array.isArray(op.args) || op.args.length !== 1 ||
@@ -23,7 +23,7 @@ function _toolSyncOperation_(ss, actor, op, verifyOnly) {
     }
     if (verifyOnly) return reject('not-found', 'No committed receipt found.');
     const requests = [];
-    const allowed = [APP_SHEETS.WAYPOINTS, APP_SHEETS.AIRPORTS];
+    const allowed = [APP_SHEETS.WAYPOINTS, APP_SHEETS.AIRPORTS, APP_SHEETS.PASSENGERS];
     const staged = new Map(), expanded = new Map();
     const proxy = {
       getSheetByName(name) {
@@ -43,7 +43,7 @@ function _toolSyncOperation_(ss, actor, op, verifyOnly) {
               expanded.set(name, (expanded.get(name) || 0) + needed);
             }
             requests.push({ appendCells: { sheetId: sheet.getSheetId(),
-              rows: [{ values: cells }], fields: 'userEnteredValue' } });
+              rows: [{ values: cells }], fields: 'userEnteredValue,userEnteredFormat' } });
             grid.push(row.slice());
           }
         };

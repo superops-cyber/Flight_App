@@ -949,15 +949,41 @@ function reverseFuelForMission(missionId) {
  }
 }
 
-function savePassengerToDB(data) {
+function savePassengerToDB(data, context) {
+if (!context) {
+ const lock = LockService.getScriptLock();
+ if (!lock.tryLock(5000)) return { success: false, error: 'Outro cadastro está em andamento. Tente novamente.' };
+ try { return savePassengerToDB(data, { ss: SpreadsheetApp.getActiveSpreadsheet(), direct: true }); }
+ finally { lock.releaseLock(); }
+}
 try {
- const ss = SpreadsheetApp.getActiveSpreadsheet();
+ const ss = context.ss;
  const sheet = ss.getSheetByName(APP_SHEETS.PASSENGERS);
   if (!sheet) {
    throw new Error("Sheet 'DB_Passengers' not found!");
  }
 
- _ensurePassengerConsentColumns_(sheet);
+ if (!data || !String(data.name || '').trim() || String(data.weight == null ? '' : data.weight).trim() === '' ||
+     !Number.isFinite(Number(data.weight)) || Number(data.weight) <= 0) {
+   throw new Error('Informe o nome e um peso válido maior que zero.');
+ }
+ if (context.direct) _ensurePassengerConsentColumns_(sheet);
+ const values = sheet.getDataRange().getValues();
+ const headers = (values[0] || []).map(h => String(h || '').trim().toUpperCase().replace(/\s+/g, '_'));
+ if (!context.direct) {
+   const expected = [['PASSENGER_NAME'], ['ID_TYPE'], ['ID_NUMBER_CPF_PASSPORT', 'ID_NUMBER', 'CPF', 'DOCUMENTO', 'ID_NUM'],
+     ['DOB'], ['WEIGHT_KG', 'WEIGHT_KGS'], ['GENDER'], ['PHONE'], ['NOTES'], ['LAST_FLOWN']];
+   if (expected.some((choices, index) => !choices.includes(headers[index]))) {
+     throw new Error('Estrutura da tabela de passageiros incompatível; cadastro preservado para revisão.');
+   }
+ }
+ const idIndex = headers.findIndex(h => ['ID_NUMBER_CPF_PASSPORT', 'ID_NUMBER', 'CPF', 'DOCUMENTO', 'ID_NUM'].includes(h));
+ const normalizeId = value => String(value || '').trim().toUpperCase().replace(/[\s.\/-]/g, '');
+ const submittedId = normalizeId(data.id_num);
+ if (submittedId && idIndex < 0) throw new Error('Coluna de identificação do passageiro indisponível.');
+ if (submittedId && values.slice(1).some(row => normalizeId(row[idIndex]) === submittedId)) {
+   throw new Error('Identificação já cadastrada; revise o registro existente.');
+ }
 
  const dobRaw = String(data && data.dob || '').trim();
  const dobCellValue = (function() {
@@ -972,11 +998,11 @@ try {
  // Mapping the data to your headers:
  // Passenger_Name | ID_Type | ID_Number... | DOB | Weight_kg | Gender | PHONE | Notes | Last_Flown
  const newRow = [
-   data.name,        // Passenger_Name
+   String(data.name).trim(), // Passenger_Name
    data.id_type,     // ID_Type
    data.id_num,      // ID_Number_CPF_Passport
    dobCellValue,     // DOB
-   data.weight,      // Weight_kg
+   Number(data.weight), // Weight_kg
    data.gender,      // Gender
    data.phone,       // PHONE
    "Added via App",  // Notes

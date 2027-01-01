@@ -25,8 +25,8 @@ function pwaOfflineSyncAPI(action, args) {
     if (writesEnabled) _offlineSyncLedger_(ss);
     return { authenticated: true, protocol: 1, actorKey, writesEnabled,
       notificationsEnabled: writesEnabled && _offlineNotificationSettings_().enabled,
-      capabilities: { completedOfflineFlight: 1, toolSync: 1, offlineManuals: 1 }, toolSyncWritesEnabled: _toolSyncEnabled_(),
-      backendVersion: 'offline-api-2027.01.01.1' };
+      capabilities: { completedOfflineFlight: 1, toolSync: 1, offlineManuals: 1, toolPassenger: 1 }, toolSyncWritesEnabled: _toolSyncEnabled_(),
+      backendVersion: 'offline-api-2027.01.01.2' };
   }
   if (action === 'getOfflineManualsMetadata') {
     const result = getAircraftDocsForTools('', { ss });

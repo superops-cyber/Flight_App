@@ -228,19 +228,20 @@ console.log('Matching staff active status: ' +
   var envelopeErrors = Object.create(null);
   var performance = null;
   if (startup) {
-    var passengerNames = Object.create(null);
-    candidates.forEach(function(id) {
-      groups[id].forEach(function(row) {
-        try {
-          var raw = JSON.parse(String(row[DISPATCH_COL.RAW_DATA] || '{}'));
-          var leg = Array.isArray(raw.legs) ? raw.legs[0] : raw;
-          (leg && leg.pax || []).forEach(function(pax) { passengerNames[String(pax.name || '').trim().toUpperCase()] = true; });
-        } catch (error) {
-          // The affected mission receives the malformed-data error below.
-        }
-      });
+    refs.passengerRecords = tables[APP_SHEETS.PASSENGERS].objects;
+    var passengerRows = refs.passengerRecords.filter(function(row) {
+      var name = String(row.PASSENGER_NAME || '').trim();
+      return name && name !== 'Unknown';
     });
-    startup.passengers = startup.passengers.filter(function(pax) { return !!passengerNames[String(pax.name).toUpperCase()]; });
+    startup.passengers = passengerRows.map(function(row, index) {
+      var value = row.WEIGHT_KG != null && row.WEIGHT_KG !== '' ? row.WEIGHT_KG : row.WEIGHT_KGS;
+      var weight = String(value == null ? '' : value).trim() === '' ? null : Number(value);
+      var original = startup.passengers[index] || {};
+      if (String(original.name || '').trim() !== String(row.PASSENGER_NAME || '').trim()) {
+        throw new Error('Passenger reference order does not match the startup data.');
+      }
+      return Object.assign({}, original, { weight: Number.isFinite(weight) && weight > 0 ? weight : null });
+    });
     tables[APP_SHEETS.AIRCRAFT].objects.forEach(function(row) {
       var reg = String(row.REGISTRATION || '').trim().toUpperCase();
       if (reg) refs.aircraftRecords[reg] = row;

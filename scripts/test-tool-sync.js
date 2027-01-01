@@ -32,10 +32,13 @@ function fixture() {
     DB_Airports: [['ICAO', 'RWY_IDENT', 'NOME', 'LATITUDE', 'LONGITUDE', 'ELEVATION', 'SURFACE',
       'INFRASTRUCTURE', 'RUNWAY_HEADING', 'KNOWN_FEATURES'],
     ['SBXX', '09', 'EXISTING', -3, -60, 100, 'WATER', 'WATER', 90, '']],
+    DB_Passengers: [['PASSENGER_NAME', 'ID_TYPE', 'ID_NUMBER_CPF_PASSPORT', 'DOB', 'WEIGHT_KG',
+      'GENDER', 'PHONE', 'NOTES', 'LAST_FLOWN']],
+    DB_Dispatch: [['FLIGHT_ID', 'PILOT'], ['SCHEDULED-1', 'Pilot']],
     OFFLINE_SYNC_REVIEW: [['Operation_ID', 'Flight_Leg_ID', 'Actor', 'Request_Digest', 'Revision',
       'Committed_At', 'Method', 'Review_Status', 'Deferred_Effects', 'Review_Payload']]
   };
-  const ids = { DB_Waypoints: 1, DB_Airports: 2, OFFLINE_SYNC_REVIEW: 3 };
+  const ids = { DB_Waypoints: 1, DB_Airports: 2, OFFLINE_SYNC_REVIEW: 3, DB_Passengers: 4, DB_Dispatch: 5 };
   const sheets = Object.fromEntries(Object.keys(tables).map(name => [name, {
     getSheetId: () => ids[name],
     getDataRange: () => ({ getValues: () => structuredClone(tables[name]) }),
@@ -44,16 +47,18 @@ function fixture() {
   const ss = { getId: () => 'fixture', getSpreadsheetTimeZone: () => 'UTC',
     getSheetByName: name => sheets[name] || null };
   const props = { ENABLE_OFFLINE_TOOL_SYNC: '1' };
-  let lost = false;
+  let lost = false, batchRequests = [];
   const context = {
-    APP_SHEETS: { WAYPOINTS: 'DB_Waypoints', AIRPORTS: 'DB_Airports' },
+    APP_SHEETS: { WAYPOINTS: 'DB_Waypoints', AIRPORTS: 'DB_Airports', PASSENGERS: 'DB_Passengers' },
     SpreadsheetApp: { getActiveSpreadsheet: () => ss },
     PropertiesService: { getScriptProperties: () => ({ getProperty: key => props[key] }) },
     LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) },
     Utilities: { DigestAlgorithm: { SHA_256: 'sha256' }, Charset: { UTF_8: 'utf8' },
       computeDigest: (algorithm, value) => crypto.createHash(algorithm).update(value).digest(),
+      formatDate: value => value.toISOString().replace(/Z$/, ''),
       base64EncodeWebSafe: bytes => Buffer.from(bytes).toString('base64url') },
     Sheets: { Spreadsheets: { batchUpdate({ requests }) {
+      batchRequests = structuredClone(requests);
       const copy = structuredClone(tables);
       for (const req of requests) {
         if (!req.appendCells) continue;
@@ -65,11 +70,12 @@ function fixture() {
       for (const name of Object.keys(tables)) tables[name] = copy[name];
       if (lost) { lost = false; throw Error('lost response'); }
     } } },
-    console: { warn() {} }
+    console: { warn() {}, error() {} }
   };
   vm.createContext(context);
   vm.runInContext(['getRequiredSheet_'].map(n => extract('Backend_Utils.js', n)).join('\n'), context);
   vm.runInContext(extract('Backend_Flight.js', 'addWaypointToDatabase'), context);
+  vm.runInContext(extract('Backend_Dispatch.js', 'savePassengerToDB'), context);
   vm.runInContext(['_airportRegistrationRunway_', 'addWaterRunwayToDatabase'].map(n => extract('Backend_Other.js', n)).join('\n'), context);
   vm.runInContext(fs.readFileSync(path.join(root, 'Backend_OfflineSync.js'), 'utf8'), context);
   vm.runInContext(extract('Backend_OfflineSyncAPI.js', '_toolSyncEnabled_'), context);
@@ -79,8 +85,34 @@ function fixture() {
     id: 'tool_' + id, method, args: [payload], flightLegId: '', actorKey: context._offlineSyncDigest_(['fixture', actor.email]),
     queuedAt: '2026-12-31T12:00:00.000Z'
   });
-  return { tables, ss, actor, context, props, operation, lose: () => { lost = true; } };
+
+  return { tables, ss, actor, context, props, operation, lose: () => { lost = true; },
+    requests: () => batchRequests };
 }
+
+test('passenger registration is atomic, retry-safe and rejects duplicate identification', () => {
+  const f = fixture();
+  const person = { name: 'Maria', id_type: 'CPF', id_num: '123.456', dob: '1990-01-02',
+    weight: '67.5', gender: 'F', phone: '123' };
+  const op = f.operation('savePassengerToDB', person);
+  const dispatch = structuredClone(f.tables.DB_Dispatch);
+  f.lose();
+  assert.equal(f.context._toolSyncOperation_(f.ss, f.actor, op, false).status, 'retry');
+  assert.equal(f.context._toolSyncOperation_(f.ss, f.actor, op, false).status, 'persisted');
+  assert.equal(f.tables.DB_Passengers.length, 2);
+  assert.equal(f.requests().find(request => request.appendCells?.sheetId === 4).appendCells.fields,
+    'userEnteredValue,userEnteredFormat');
+  assert.equal(f.context._toolSyncOperation_(f.ss, f.actor,
+    { ...op, args: [{ ...person, weight: 70 }] }, false).status, 'conflict');
+  assert.equal(f.context._toolSyncOperation_(f.ss, { email: 'other@example.test' }, op, false).status, 'rejected');
+  assert.equal(f.context._toolSyncOperation_(f.ss, f.actor, f.operation(op.method, person), false).status, 'rejected');
+  assert.equal(f.context._toolSyncOperation_(f.ss, f.actor,
+    f.operation(op.method, { ...person, id_num: '999', weight: '' }), false).status, 'rejected');
+  assert.equal(f.context._toolSyncOperation_(f.ss, f.actor,
+    f.operation(op.method, { ...person, id_num: '999' }), false).status, 'persisted');
+  assert.equal(f.tables.DB_Passengers.length, 3);
+  assert.deepEqual(f.tables.DB_Dispatch, dispatch);
+});
 
 test('tool receipt and row commit atomically; lost response and identical retry do not duplicate', () => {
   const f = fixture();

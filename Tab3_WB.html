@@ -1713,7 +1713,8 @@ function wbBuildPaxForSync_() {
       category: String(passenger.category || ''),
       chargeRate: String(passenger.chargeRate || ''),
       chargedAmount: wbNum_(passenger.chargedAmount, 0),
-      phone: String(passenger.phone || '')
+      phone: String(passenger.phone || ''),
+      toolRegistrationId: String(passenger.toolRegistrationId || '')
     };
   });
 
@@ -1729,7 +1730,8 @@ function wbBuildPaxForSync_() {
       category: String(passenger.category || ''),
       chargeRate: String(passenger.chargeRate || ''),
       chargedAmount: wbNum_(passenger.chargedAmount, 0),
-      phone: String(passenger.phone || '')
+      phone: String(passenger.phone || ''),
+      toolRegistrationId: String(passenger.toolRegistrationId || '')
     };
   });
 

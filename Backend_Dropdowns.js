@@ -292,7 +292,8 @@ routes: routeData.vals.map((r, idx) => ({
      return {
        name: name,
        nameDisplay: consentCurrent ? (String(name) + ' ✓') : String(name),
-       weight: parseFloat(r[weightIdx]) || 80,
+       weight: String(r[weightIdx] == null ? '' : r[weightIdx]).trim() !== '' &&
+         Number.isFinite(Number(r[weightIdx])) && Number(r[weightIdx]) > 0 ? Number(r[weightIdx]) : null,
        gender: r[h.indexOf("GENDER")] || "U",
        dob: safeDobStr(dobIdx !== -1 ? r[dobIdx] : ""),
        phone: phoneIdx !== -1 ? String(r[phoneIdx] || "") : "",
