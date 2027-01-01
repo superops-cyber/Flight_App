@@ -82,10 +82,13 @@ Missing required references are reported rather than silently treated as
 ready. A reference-only refresh reconciles confirmed scheduled cancellations
 without removing or rebinding unrelated queued operations.
 
-Offline Flight retains the existing pilot acknowledgements. Its creation and
-subsequent flight operations remain queued until authenticated replay and receipt
-verification succeed. Scheduled-flight approval and aircraft checks are unchanged.
-A new local flight initializes W&B and
+Offline Flight retains the existing pilot acknowledgements. The previous creation
+endpoint is retired and does not create new Dispatch records; uncommitted legacy
+creation requests require manual review, while matching committed receipts remain
+verifiable. A backend-only completed-flight submission endpoint is available
+for isolated testing, but the PWA does not submit to it yet. Do not use this
+review build for operational Offline Flights. Scheduled-flight approval
+and aircraft checks are unchanged. A new local flight initializes W&B and
 performance from cached aircraft, station, envelope, airport and performance
 references. W&B is blocked if required aircraft or crew data is missing or
 if saved flight configuration differs from the current references; no estimated
@@ -95,11 +98,94 @@ If no separate copilot station is defined, the explicitly recorded front-seat
 station is shared with the copilot seat, as in the online initializer; a
 present but invalid separate copilot station is not silently replaced.
 
-### Offline flight creation API (review only)
+### Completed offline flight submission (backend review only)
 
-`pwaOfflineSyncAPI('createOfflineFlight', [operation])` accepts one immutable
-operation. The PWA must persist its ID, timestamp, actor binding, mission and
-acknowledgements before calling; retries must send the identical operation:
+`pwaOfflineSyncAPI('submitCompletedOfflineFlight', [operation])` and the HTTP
+sync action of the same name accept the operation below. Synchronization must
+be enabled, and `actorKey` must bind the active staff account to the configured
+development spreadsheet. The actor must be registered and named in the crew.
+The OFL ID may have a lowercase 32-hex UUID suffix or a legacy five-digit
+suffix; its date must match the mission date. Submit only after debrief.
+
+```js
+{
+  id: 'outbox_<uuid>',
+  method: 'submitCompletedOfflineFlight',
+  actorKey: '<actorKey from the downloaded package or flightSyncReady>',
+  flightLegId: 'OFL261220-<32 lowercase hex digits>-01',
+  queuedAt: '2026-12-20T14:00:00.000Z',
+  args: [{
+    mission: {
+      date: '2026-12-20', acft: 'PT-TEST', pilot: 'Pilot Name',
+      copilot: '', route: ['SBGR', 'SBRJ']
+      // Include the remaining original mission and training metadata here.
+    },
+    acknowledgements: { license: true, duty: true, runwayAuthorization: true },
+    briefing: {
+      flightLegId: '<same flightLegId>', date: '2026-12-20', acft: 'PT-TEST',
+      pilot: 'Pilot Name', from: 'SBGR', to: 'SBRJ', startTach: 410,
+      fuelTotal: 118, actualLoadJSON: '<original briefing JSON>'
+    },
+    wb: {
+      flightId: '<same flightLegId>', isSafe: true, grossWeight: 950,
+      cgPosition: 2.2, items: [],
+      crew: { pic: 'Pilot Name', copilot: '', members: [
+        { name: 'Pilot Name', role: 'PIC' }
+      ] },
+      seats: { pilot: { status: 'installed', passenger: {
+        name: 'Pilot Name', actualWeight: 82, verified: true
+      } } }
+    },
+    performance: {
+      flightId: '<same flightLegId>',
+      lastPerformanceResult: { success: true, blocking: false,
+        takeoffRollM: 420, landingRollM: 350 }
+    },
+    events: {
+      brakesRelease: '12:00', airborne: '12:05', landed: '12:55',
+      brakesApplied: '13:00', debriefAt: '2026-12-20T13:30:00.000Z'
+    },
+    arrival: { riskMatrix: 'LOW' },
+    debrief: {
+      flightLegId: '<same flightLegId>', endTach: 411, fuelEnd: 78,
+      fuelUsed: 40, numLdgs: 1,
+      landingLog: [{ timeZ: '12:55', icao: 'SBRJ', type: 'FULL' }]
+      // Include the original discrepancies and training debrief if applicable.
+    }
+  }]
+}
+```
+
+Send the full original briefing, W&B, performance, arrival, and debrief
+objects, including fields omitted from the example. Recorded event values may
+instead all be full UTC ISO timestamps; do not mix the formats. Existing
+`HH:mm` values remain unchanged and no dates or seconds are invented for them.
+The debrief timestamp must always be UTC ISO. Aircraft must be uniquely
+registered, the crew and recorded verified seating must match, and recorded
+W&B/performance must be nonblocking. This checks submitted evidence but does
+not independently recalculate historical W&B or performance from an immutable
+reference snapshot; that validation and operational PWA integration remain
+unimplemented.
+
+The endpoint atomically appends one `LOG_Flights` row and a receipt; it never
+reads or modifies Dispatch. The original submitted fields and event evidence
+are retained in `Actual_Load_JSON`. An identical retry (or
+`reconcileFlightSyncOperation`) verifies the receipt and flight row and returns
+`persisted` with `duplicate: true`. `retry` means the outcome is uncertain:
+resend the **identical** operation. A changed operation or an already-used
+flight identity returns `conflict`; invalid evidence returns `rejected`.
+
+All downstream effects remain explicitly `pending` in a `NEEDS_REVIEW` receipt.
+No tach, duty, maintenance, fuel, training, financial, reporting or
+notification effects are performed, and the existing effect-reconciliation
+endpoint does not process these submissions. Preserve them for future review.
+
+### Retired offline flight creation API
+
+`pwaOfflineSyncAPI('createOfflineFlight', [operation])` no longer creates a
+Dispatch row. An identical previously committed request can still return its
+verified receipt; a request without a receipt returns `review_required` and must
+be preserved. The historical operation format is:
 
 ```js
 {
@@ -126,11 +212,9 @@ The existing five-digit OFL suffix is also accepted, but new PWA flights use a
 UUID. The mission and leg IDs remain unchanged. The configured development
 spreadsheet and authenticated staff account must match `actorKey`; the
 authenticated staff member must be assigned, and the existing pilot-aircraft
-authorization and CVA scheduling policy apply. The three acknowledgements are
-the existing Offline Flight acknowledgements, captured at creation. Dispatch
-and flight-history collisions are rejected. The Dispatch append and the receipt
-commit atomically; the new Dispatch row retains the original `DRAFT_OFFLINE`
-status.
+authorization and CVA scheduling policy applied to the historical creation path.
+The three acknowledgements are the existing Offline Flight acknowledgements,
+captured at creation. Historical Dispatch append and receipt commits were atomic.
 
 Success returns `{status:'persisted', operationId, missionId, flightLegId,
 missionCreationId, revision, duplicate}`. This revision identifies the
@@ -139,14 +223,9 @@ creation receipt; it is **not** a flight-log synchronization baseline.
 `pwaOfflineSyncAPI('reconcileFlightSyncOperation', [operation])`. Reconciliation
 returns the same successful receipt or `not-found`/`conflict`; never substitute
 a new operation ID after an uncertain result. Invalid data is `rejected` and
-identity/binding collisions are `conflict`. Disabled writes fail before any
-creation. The PWA queues creation ahead of subsequent flight changes, verifies
-and persists its receipt, then obtains the separate flight-log baseline before
-replay. A `DRAFT_OFFLINE` leg is eligible only when its assigned authenticated
-actor, OFL identity, original acknowledgements, creation identity and unique
-creation receipt match. This does not mark the mission approved. Existing
-queued `saveMission` operations lack reliable acknowledgement and account
-evidence; they remain untouched for manual review.
+identity/binding mismatches are `conflict`. Disabled writes fail before receipt
+verification. Existing queued `saveMission` and `createOfflineFlight` operations
+must not be automatically converted or discarded.
 
 ### Phase 4B: offline communications (review build)
 

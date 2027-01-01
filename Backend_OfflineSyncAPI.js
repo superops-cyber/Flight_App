@@ -1,9 +1,9 @@
 function pwaOfflineSyncAPI(action, args) {
   const reads = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'exportOfflineMissionPackage', 'reconcileFlightSyncOperation', 'recoverLegacyBriefingReceipt', 'reconcileFlightSyncEffects', 'deliverFlightNotification', 'resolveFlightNotification'];
-  if (!reads.includes(action) && !['applyFlightSyncOperation', 'createOfflineFlight'].includes(action)) throw new Error('Unsupported offline synchronization action.');
+  if (!reads.includes(action) && !['applyFlightSyncOperation', 'createOfflineFlight', 'submitCompletedOfflineFlight'].includes(action)) throw new Error('Unsupported offline synchronization action.');
   const expected = ['flightSyncReady', 'getFlightSyncReview'].includes(action) ? 0 : 1;
   if (!Array.isArray(args) || args.length !== expected) throw new Error('Invalid synchronization argument count.');
-  const { ss, actor } = ['applyFlightSyncOperation', 'createOfflineFlight', 'deliverFlightNotification', 'resolveFlightNotification'].includes(action)
+  const { ss, actor } = ['applyFlightSyncOperation', 'createOfflineFlight', 'submitCompletedOfflineFlight', 'deliverFlightNotification', 'resolveFlightNotification'].includes(action)
     ? _offlineSyncContext_() : _offlineSyncStaffContext_();
   const actorKey = _offlineSyncDigest_([ss.getId(), actor.email]);
   if (action === 'exportOfflineMissionPackage') {
@@ -34,7 +34,8 @@ function pwaOfflineSyncAPI(action, args) {
   if (args[0]?.actorKey !== actorKey) {
     return { status: 'conflict', error: 'Queued operation has no matching authenticated account and spreadsheet binding. Review before resubmitting.' };
   }
-  if (action === 'createOfflineFlight') return _offlineSyncCreateFlight_(ss, actor, args[0]);
+  if (action === 'createOfflineFlight') return _offlineSyncRetiredCreation_(ss, actor, args[0]);
+  if (action === 'submitCompletedOfflineFlight') return _offlineSyncSubmitCompleted_(ss, actor, args[0]);
   return action === 'reconcileFlightSyncOperation'
     ? _offlineSyncReconcile_(ss, actor, args[0]) : _offlineSyncApply_(ss, actor, args[0]);
 }
