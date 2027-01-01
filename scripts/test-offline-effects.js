@@ -195,11 +195,15 @@ function completedOfflineOperation(s, training = false) {
         seats: { pilot: { status: 'installed', passenger: { name: 'Test Pilot', actualWeight: 82, verified: true } },
           ...(training ? { copilot: { status: 'installed', passenger: { name: 'Test Student', actualWeight: 68, verified: true } } } : {}) },
         fuel: 80 },
-      performance: { flightId: id, lastPerformanceResult: { success: true, blocking: false, takeoffRollM: 420, landingRollM: 350 }, actualToRoll: 390 },
+      performance: { flightId: id, lastPerformanceResult: { success: true, blocking: false, takeoffRollM: 420, landingRollM: 350 } },
+      release: { flightLegId: id, riskTotal: 7, riskDetail: { weather: 2 },
+        runwaySnapshot: { runwayIdent: '09', fromIcao: 'SBTEST', surfaceCondition: 'WET',
+          runwayLengthM: 900, takeoffRollM: 420, rollStopM: 770 }, wbSnapshot: { weightKg: 950, cgIn: 2.2 } },
+      takeoffRoll: { capturedAt: '2026-12-20T12:05:00.000Z', distanceAtVrM: 390, vrKts: 50 },
       events: { brakesRelease: '2026-12-20T12:00:00.000Z', airborne: '2026-12-20T12:05:00.000Z',
         landed: '2026-12-20T12:55:00.000Z', brakesApplied: '2026-12-20T13:00:00.000Z',
         debriefAt: '2026-12-20T13:30:00.000Z' },
-      arrival: { riskMatrix: 'LOW' },
+      arrival: { flightLegId: id, riskTotal: 9, arrivalJson: { savedAt: '2026-12-20T13:00:00.000Z', runwayIdent: '27' } },
       debrief: { flightLegId: id, endTach: 411, fuelEnd: 78, fuelUsed: 40, numLdgs: 1,
         squawks: 'Latch stiff', landingLog: [{ icao: 'SBEND', timeZ: '12:55', type: 'FULL' }],
         ...(training ? { trainingDebrief: { traineeName: 'Test Student', instructorName: 'Test Pilot',
@@ -224,11 +228,21 @@ test('completed offline solo and training flights commit atomically without Disp
     assert.equal(row[col.AIRBORNE], '12:05');
     assert.equal(row[col.LANDED], '12:55');
     assert.equal(row[col.BRAKES_APPLIED], '13:00');
+    assert.equal(row[col.TO_RISK_MATRIX], 7);
+    assert.equal(row[col.LANDING_RISK_MATRIX], 9);
+    assert.equal(row[col.ACTUAL_TO_ROLL], 390);
     const load = JSON.parse(row[col.ACTUAL_LOAD_JSON]);
     assert.deepEqual(load.offlineFlight.events, op.args[0].events);
     assert.deepEqual(load.offlineFlight.mission, op.args[0].mission);
     assert.deepEqual(load.wb, op.args[0].wb);
     assert.deepEqual(load.performance, op.args[0].performance);
+    assert.deepEqual(load.runwaySnapshot, op.args[0].release.runwaySnapshot);
+    assert.deepEqual(load.wbSnapshot, op.args[0].release.wbSnapshot);
+    assert.deepEqual(load.arrival, op.args[0].arrival.arrivalJson);
+    assert.deepEqual(load.takeoffRoll, op.args[0].takeoffRoll);
+    assert.equal(load.calcToRoll, 420);
+    assert.equal(load.actualToRollM, 390);
+    assert.equal(load.wet, true);
     assert.equal(load.customEvidence, 'original');
     assert.deepEqual(load.debrief.landingLog, op.args[0].debrief.landingLog);
     if (training) assert.equal(load.debrief.trainingDebrief.traineeName, 'Test Student');
@@ -276,7 +290,9 @@ test('completed offline submission rejects invalid evidence and account binding'
     op => { op.args[0].performance.lastPerformanceResult.blocking = true; },
     op => { op.args[0].briefing.pilot = 'Test Student'; },
     op => { op.args[0].wb.seats.pilot.passenger.verified = false; },
-    op => { op.args[0].debrief.trainingDebrief = { traineeName: 'Test Student' }; }
+    op => { op.args[0].debrief.trainingDebrief = { traineeName: 'Test Student' }; },
+    op => { delete op.args[0].release.riskTotal; },
+    op => { delete op.args[0].arrival.arrivalJson; }
   ]) {
     const op = completedOfflineOperation(s); edit(op);
     assert.equal(s.context.pwaOfflineSyncAPI('submitCompletedOfflineFlight', [op]).status, 'rejected');
@@ -312,7 +328,7 @@ test('completed flight rejects a different actor and supports distinct OFL ident
   for (const suffix of ['1234567890abcdef1234567890abcdef', '12345']) {
     const op = completedOfflineOperation(s);
     op.flightLegId = 'OFL261220-' + suffix + '-01';
-    for (const part of [op.args[0].mission, op.args[0].briefing, op.args[0].debrief]) part.flightLegId = op.flightLegId;
+    for (const part of [op.args[0].mission, op.args[0].briefing, op.args[0].release, op.args[0].arrival, op.args[0].debrief]) part.flightLegId = op.flightLegId;
     op.args[0].wb.flightId = op.flightLegId;
     op.args[0].performance.flightId = op.flightLegId;
     assert.equal(s.context.pwaOfflineSyncAPI('submitCompletedOfflineFlight', [op]).status, 'persisted');

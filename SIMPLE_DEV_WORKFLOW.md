@@ -72,8 +72,8 @@ npm run release:deploy:legacy
 
 ### Reference-data review build
 
-The prepared reference-data builds are `flightdeck-2026.12.31.5`,
-`flightdeck-shell-v25` and `offline-api-2026.12.31.5`. A verified package can
+The prepared reference-data builds are `flightdeck-2026.12.31.6`,
+`flightdeck-shell-v26` and `offline-api-2026.12.31.6`. A verified package can
 contain no scheduled missions; reference completeness and mission-specific
 checks remain separate. The export reads aircraft and crew references without
 filtering them by scheduled missions. It includes aircraft records, stations,
@@ -85,9 +85,11 @@ without removing or rebinding unrelated queued operations.
 Offline Flight retains the existing pilot acknowledgements. The previous creation
 endpoint is retired and does not create new Dispatch records; uncommitted legacy
 creation requests require manual review, while matching committed receipts remain
-verifiable. A backend-only completed-flight submission endpoint is available
-for isolated testing, but the PWA does not submit to it yet. Do not use this
-review build for operational Offline Flights. Scheduled-flight approval
+verifiable. The PWA stores newly created Offline Flight operations locally
+and submits one immutable completed-flight operation after debrief, only to a
+backend advertising the required capability. Do not use this review build for
+operational Offline Flights: downstream effects remain pending and historical
+W&B/performance are not independently recalculated at submission. Scheduled-flight approval
 and aircraft checks are unchanged. A new local flight initializes W&B and
 performance from cached aircraft, station, envelope, airport and performance
 references. W&B is blocked if required aircraft or crew data is missing or
@@ -98,7 +100,7 @@ If no separate copilot station is defined, the explicitly recorded front-seat
 station is shared with the copilot seat, as in the online initializer; a
 present but invalid separate copilot station is not silently replaced.
 
-### Completed offline flight submission (backend review only)
+### Completed offline flight submission (review only)
 
 `pwaOfflineSyncAPI('submitCompletedOfflineFlight', [operation])` and the HTTP
 sync action of the same name accept the operation below. Synchronization must
@@ -141,11 +143,18 @@ suffix; its date must match the mission date. Submit only after debrief.
       lastPerformanceResult: { success: true, blocking: false,
         takeoffRollM: 420, landingRollM: 350 }
     },
+    release: {
+      flightLegId: '<same flightLegId>', riskTotal: 7,
+      runwaySnapshot: { runwayIdent: '09', takeoffRollM: 420 },
+      wbSnapshot: { weightKg: 950, cgIn: 2.2 }
+    },
+    takeoffRoll: { capturedAt: '2026-12-20T12:05:00.000Z', distanceAtVrM: 390 },
     events: {
       brakesRelease: '12:00', airborne: '12:05', landed: '12:55',
       brakesApplied: '13:00', debriefAt: '2026-12-20T13:30:00.000Z'
     },
-    arrival: { riskMatrix: 'LOW' },
+    arrival: { flightLegId: '<same flightLegId>', riskTotal: 9,
+      arrivalJson: { savedAt: '2026-12-20T13:00:00.000Z', runwayIdent: '27' } },
     debrief: {
       flightLegId: '<same flightLegId>', endTach: 411, fuelEnd: 78,
       fuelUsed: 40, numLdgs: 1,
@@ -164,8 +173,15 @@ The debrief timestamp must always be UTC ISO. Aircraft must be uniquely
 registered, the crew and recorded verified seating must match, and recorded
 W&B/performance must be nonblocking. This checks submitted evidence but does
 not independently recalculate historical W&B or performance from an immutable
-reference snapshot; that validation and operational PWA integration remain
-unimplemented.
+reference snapshot; that validation remains unimplemented.
+
+Release and arrival risk totals populate their respective log columns. Release
+runway and W&B snapshots populate the report-compatible load fields; the
+original snapshots and arrival JSON are also retained. The optional takeoff
+roll is the recorded Tab 6 measurement, not the calculated Tab 4 roll; when
+absent the actual-roll column remains empty. The OAuth `flightSyncReady`
+response advertises `capabilities.completedOfflineFlight: 1`; callers must
+require this capability before submitting.
 
 The endpoint atomically appends one `LOG_Flights` row and a receipt; it never
 reads or modifies Dispatch. The original submitted fields and event evidence
@@ -179,6 +195,11 @@ All downstream effects remain explicitly `pending` in a `NEEDS_REVIEW` receipt.
 No tach, duty, maintenance, fuel, training, financial, reporting or
 notification effects are performed, and the existing effect-reconciliation
 endpoint does not process these submissions. Preserve them for future review.
+Legacy OFL creation and flight operations are not automatically converted.
+The PWA retains the verified submission receipt and local source operations.
+The backend rejects a submission or resulting load JSON over 49,000 characters;
+the PWA preserves rejected submissions and their original local evidence for
+review. Retained source operations also consume device storage.
 
 ### Retired offline flight creation API
 

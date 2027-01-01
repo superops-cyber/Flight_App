@@ -168,7 +168,8 @@ function doPost(e) {
         let result;
         if (action === 'flightSyncReady') {
           _offlineSyncLedger_(ss);
-          result = { authenticated: true, protocol: 1 };
+          result = { authenticated: true, protocol: 1, capabilities: { completedOfflineFlight: 1 },
+            backendVersion: 'offline-api-2026.12.31.6' };
         } else if (['createOfflineFlight', 'submitCompletedOfflineFlight', 'reconcileFlightSyncOperation'].includes(action)) {
           result = args[0]?.actorKey !== _offlineSyncDigest_([ss.getId(), actor.email])
             ? { status: 'conflict', error: 'Queued operation has no matching authenticated account and spreadsheet binding.' }

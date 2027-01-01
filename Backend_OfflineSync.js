@@ -266,10 +266,10 @@ function _offlineSyncSubmitCompleted_(ss, actor, op) {
       return reject('conflict', 'Flight identity is already in use; review existing records.');
     }
     const body = op.args[0], mission = body?.mission, ack = body?.acknowledgements;
-    const briefing = body?.briefing, wb = body?.wb, performance = body?.performance;
+    const briefing = body?.briefing, wb = body?.wb, performance = body?.performance, release = body?.release;
     const events = body?.events, arrival = body?.arrival, debrief = body?.debrief;
     const object = value => value && typeof value === 'object' && !Array.isArray(value);
-    if (![body, mission, ack, briefing, wb, performance, events, arrival, debrief].every(object) ||
+    if (![body, mission, ack, briefing, wb, performance, release, events, arrival, debrief].every(object) ||
         !Object.keys(wb).length || !Object.keys(performance).length || !Object.keys(arrival).length ||
         ack.license !== true || ack.duty !== true || ack.runwayAuthorization !== true) {
       return reject('rejected', 'Mission, acknowledgements and complete flight evidence are required.');
@@ -284,7 +284,8 @@ function _offlineSyncSubmitCompleted_(ss, actor, op) {
         !reg || _flightCrewUnassigned_(pilot) || route.length < 2 ||
         route.some(fix => typeof fix !== 'string' || !fix.trim()) ||
         (mission.flightLegId && mission.flightLegId !== id) ||
-        briefing.flightLegId !== id || wb.flightId !== id || debrief.flightLegId !== id) {
+        briefing.flightLegId !== id || wb.flightId !== id || release.flightLegId !== id ||
+        arrival.flightLegId !== id || debrief.flightLegId !== id) {
       return reject('rejected', 'Flight identity, date, crew, aircraft or route is invalid.');
     }
     const crew = _flightCrewResolve_(ss, { copilot }, pilot);
@@ -298,6 +299,11 @@ function _offlineSyncSubmitCompleted_(ss, actor, op) {
       return reject('rejected', 'Expected one registered aircraft.');
     }
     const numeric = value => value !== '' && value != null && Number.isFinite(Number(value)) && Number(value) >= 0;
+    if (!numeric(release.riskTotal) || !numeric(arrival.riskTotal) ||
+        !object(release.runwaySnapshot) || !object(release.wbSnapshot) || !object(arrival.arrivalJson) ||
+        (body.takeoffRoll != null && !object(body.takeoffRoll))) {
+      return reject('rejected', 'Recorded release, arrival risk and runway evidence are required.');
+    }
     const perf = performance.lastPerformanceResult;
     if (wb.isSafe !== true || !numeric(wb.grossWeight) || Number(wb.grossWeight) <= 0 ||
         !numeric(wb.cgPosition) || !object(wb.seats) || !Array.isArray(wb.items) ||
@@ -383,10 +389,50 @@ function _offlineSyncSubmitCompleted_(ss, actor, op) {
         (training.traineeName && training.instructorName && _flightCrewSame_(training.traineeName, training.instructorName)))) {
       return reject('rejected', 'Training identities do not match the recorded crew.');
     }
+    const runway = release.runwaySnapshot, wbSnapshot = release.wbSnapshot, takeoffRoll = body.takeoffRoll;
     const load = { ...briefingLoad, pilot, copilot, crew: wb.crew, wb, performance,
-      offlineFlight: { version: 1, mission, acknowledgements: ack, events, arrival,
-        briefing, debrief, submissionOperationId: op.id, actor: actor.email },
+      release, runwaySnapshot: runway, wbSnapshot, arrival: arrival.arrivalJson,
+      offlineFlight: { version: 1, mission, acknowledgements: ack, events, release, arrival,
+        briefing, debrief, ...(takeoffRoll ? { takeoffRoll } : {}),
+        ...(Array.isArray(body.recordedOperations) ? { recordedOperations: body.recordedOperations } : {}),
+        submissionOperationId: op.id, actor: actor.email },
       debrief: { ...debrief, debriefAt: events.debriefAt } };
+    const numericRunwayFields = {
+      runwayLengthM: 'runwayLengthM', runwayWidthM: 'runwayWidthM', officialRunwayLengthM: 'officialRunwayLengthM',
+      officialRunwayWidthM: 'officialRunwayWidthM', elevationFt: 'elevationFt', slopePct: 'slopePct',
+      cutdownAreaM: 'cutdownAreaM', heading: 'heading', windDir: 'windDir', windSpd: 'windSpd', tempC: 'tempC',
+      flaps: 'flaps', humidity: 'humidity', headTailKts: 'headTailKts', crosswindKts: 'crosswindKts',
+      calcToRoll: 'takeoffRollM', landingRollM: 'landingRollM', combinedRollM: 'rollStopM',
+      abortPointM: 'abortPointM', vrDistM: 'vrDistM', mapDistM: 'mapDistM',
+      densityAltitudeFt: 'densityAltitudeFt', pressureAltitudeFt: 'pressureAltitudeFt', isaDeviationC: 'isaDeviationC'
+    };
+    Object.keys(numericRunwayFields).forEach(key => {
+      const value = runway[numericRunwayFields[key]];
+      if (value != null && value !== '' && Number.isFinite(Number(value))) load[key] = Number(value);
+    });
+    const qnh = runway.qnhHpa != null ? runway.qnhHpa : runway.qnh;
+    if (qnh != null && qnh !== '' && Number.isFinite(Number(qnh))) load.qnhHpa = Number(qnh);
+    ['runwayIdent', 'fromIcao', 'surface', 'surfaceCondition'].forEach(key => {
+      if (typeof runway[key] === 'string') load[key] = runway[key].trim();
+    });
+    if (load.surfaceCondition) {
+      load.surfaceCondition = load.surfaceCondition.toUpperCase();
+      load.wet = load.surfaceCondition === 'WET';
+    }
+    if (typeof runway.blocking === 'boolean') load.blocking = runway.blocking;
+    if (Array.isArray(runway.warnings)) load.warnings = runway.warnings;
+    if (numeric(wbSnapshot.weightKg) && Number(wbSnapshot.weightKg) > 0) load.weightKg = Number(wbSnapshot.weightKg);
+    if (numeric(wbSnapshot.cgIn) && Number(wbSnapshot.cgIn) > 0) load.cgIn = Number(wbSnapshot.cgIn);
+    if (arrival.arrivalJson.savedAt) load.arrivalSavedAt = arrival.arrivalJson.savedAt;
+    if (iso) load.releasedAt = events.brakesRelease;
+    let rollDistance = null;
+    if (takeoffRoll) {
+      if (numeric(takeoffRoll.distanceAtVrM)) rollDistance = Math.round(Number(takeoffRoll.distanceAtVrM));
+      else if (numeric(takeoffRoll.distanceAtVrNm)) rollDistance = Math.round(Number(takeoffRoll.distanceAtVrNm) * 1852);
+      load.takeoffRoll = takeoffRoll;
+      if (takeoffRoll.capturedAt) load.takeoffRollSavedAt = takeoffRoll.capturedAt;
+      if (rollDistance != null) { load.actualToRollM = rollDistance; load.vrDistM = rollDistance; }
+    }
     const serialized = JSON.stringify(load);
     const row = new Array(headers.length).fill('');
     const put = (key, value) => { row[LOG_FLIGHT_COL[key]] = value == null ? '' : value; };
@@ -397,11 +443,11 @@ function _offlineSyncSubmitCompleted_(ss, actor, op) {
     put('TOTAL_TIME', String(Math.floor(minutes / 60)).padStart(2, '0') + ':' + String(minutes % 60).padStart(2, '0'));
     put('FUEL_START', Number(briefing.fuelTotal)); put('FUEL_END', Number(debrief.fuelEnd));
     put('FUEL_USED', Number(debrief.fuelUsed)); put('OIL', briefing.oil); put('VOLTS', briefing.volts);
-    put('SQUAWKS', String(debrief.squawks || '')); put('TO_RISK_MATRIX', briefing.riskMatrix);
+    put('SQUAWKS', String(debrief.squawks || '')); put('TO_RISK_MATRIX', Number(release.riskTotal));
     for (const [column, key] of [['BRAKES_RELEASE', 'brakesRelease'], ['AIRBORNE', 'airborne'],
       ['LANDED', 'landed'], ['BRAKES_APPLIED', 'brakesApplied']]) put(column, iso ? events[key].slice(11, 16) : events[key]);
-    put('ACTUAL_LOAD_JSON', serialized); put('LANDING_RISK_MATRIX', arrival.riskMatrix);
-    put('NUM_LDGS', Number(debrief.numLdgs)); put('ACTUAL_TO_ROLL', performance.actualToRoll);
+    put('ACTUAL_LOAD_JSON', serialized); put('LANDING_RISK_MATRIX', Number(arrival.riskTotal));
+    put('NUM_LDGS', Number(debrief.numLdgs)); put('ACTUAL_TO_ROLL', rollDistance);
     put('NUM_TOUCH_AND_GOS', Number(debrief.numTouchAndGos || 0));
     const revision = _offlineSyncCompletedRowRevision_(row);
     const state = { version: 1, eventAt: events.debriefAt, sourceQueuedAt: op.queuedAt,
