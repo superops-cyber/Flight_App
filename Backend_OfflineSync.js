@@ -320,8 +320,22 @@ function _offlineSyncLeg_(ss, actor, id) {
   }
   const missionId = text(leg[DISPATCH_COL.MISSION_ID]);
   const allowed = ['approved', 'in-flight', 'in flight', 'departed', 'flown', 'complete', 'completed'];
-  if (!missionId || !dispatch.rows.filter(row => text(row[DISPATCH_COL.MISSION_ID]) === missionId)
-    .every(row => allowed.includes(norm(row[DISPATCH_COL.STATUS])))) {
+  const missionRows = dispatch.rows.filter(row => text(row[DISPATCH_COL.MISSION_ID]) === missionId);
+  let verifiedOfflineDraft = false;
+  if (/^OFL\d{6}-(?:[a-f0-9]{32}|\d{5})-01$/.test(id) &&
+      missionRows.length === 1 && norm(leg[DISPATCH_COL.STATUS]) === 'draft_offline') {
+    let raw;
+    try { raw = JSON.parse(text(leg[DISPATCH_COL.RAW_DATA])); }
+    catch (error) { throw new Error('Offline creation evidence is unreadable.'); }
+    const ack = raw?.offlineAcknowledgements;
+    const receipts = _offlineSyncLedger_(ss).rows.filter(row => row[0] === raw?.offlineCreationOperationId);
+    verifiedOfflineDraft = !!raw?.missionCreationId && ack?.license === true && ack?.duty === true &&
+      ack?.runwayAuthorization === true && receipts.length === 1 && receipts[0][1] === id &&
+      receipts[0][2] === actor.email && receipts[0][6] === 'createOfflineFlight' &&
+      !!receipts[0][3] && String(receipts[0][4] || '').startsWith('creation:') &&
+      receipts[0][9] === raw.missionCreationId && missionIdFromFlightLeg_(id) === missionId;
+  }
+  if (!missionId || !(verifiedOfflineDraft || missionRows.every(row => allowed.includes(norm(row[DISPATCH_COL.STATUS]))))) {
     throw new Error('Dispatch mission is not approved for synchronization.');
   }
   const sheet = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS);
@@ -338,8 +352,7 @@ function _offlineSyncLeg_(ss, actor, id) {
   const rows = [];
   for (let i = 1; i < grid.length; i++) if (text(grid[i][LOG_FLIGHT_COL.FLIGHT_ID]) === id) rows.push(i);
   if (rows.length > 1) throw new Error('Duplicate LOG_FLIGHTS records require review.');
-  const missionCreationId = _missionCreationIdFromRows_(
-    dispatch.rows.filter(row => text(row[DISPATCH_COL.MISSION_ID]) === missionId));
+  const missionCreationId = _missionCreationIdFromRows_(missionRows);
   return { missionId, missionCreationId, sheet, grid, index: rows.length ? rows[0] : -1, dispatchGrid: [dispatch.headers, ...dispatch.rows],
     assignment: leg.slice(0, DISPATCH_COL.STATUS),
     zone: ss.getSpreadsheetTimeZone() };

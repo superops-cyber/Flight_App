@@ -72,8 +72,8 @@ npm run release:deploy:legacy
 
 ### Reference-data review build
 
-The prepared reference-data builds are `flightdeck-2026.12.31.4`,
-`flightdeck-shell-v24` and `offline-api-2026.12.31.4`. A verified package can
+The prepared reference-data builds are `flightdeck-2026.12.31.5`,
+`flightdeck-shell-v25` and `offline-api-2026.12.31.5`. A verified package can
 contain no scheduled missions; reference completeness and mission-specific
 checks remain separate. The export reads aircraft and crew references without
 filtering them by scheduled missions. It includes aircraft records, stations,
@@ -82,10 +82,10 @@ Missing required references are reported rather than silently treated as
 ready. A reference-only refresh reconciles confirmed scheduled cancellations
 without removing or rebinding unrelated queued operations.
 
-Offline Flight retains the existing pilot acknowledgements. Local-to-server
-flight replay for a newly created offline flight is not part of this build;
-do not treat a locally queued draft as synchronized. Scheduled-flight approval
-and aircraft checks are unchanged. A new local flight initializes W&B and
+Offline Flight retains the existing pilot acknowledgements. Its creation and
+subsequent flight operations remain queued until authenticated replay and receipt
+verification succeed. Scheduled-flight approval and aircraft checks are unchanged.
+A new local flight initializes W&B and
 performance from cached aircraft, station, envelope, airport and performance
 references. W&B is blocked if required aircraft or crew data is missing or
 if saved flight configuration differs from the current references; no estimated
@@ -140,11 +140,13 @@ creation receipt; it is **not** a flight-log synchronization baseline.
 returns the same successful receipt or `not-found`/`conflict`; never substitute
 a new operation ID after an uncertain result. Invalid data is `rejected` and
 identity/binding collisions are `conflict`. Disabled writes fail before any
-creation. The next PWA task must queue this operation before all flight changes,
-persist the returned mission creation identity, and handle the existing draft
-status and baseline rules without silently approving a flight. This review
-build does not yet wire the PWA creation flow to the new endpoint or replay
-the remaining flight operations.
+creation. The PWA queues creation ahead of subsequent flight changes, verifies
+and persists its receipt, then obtains the separate flight-log baseline before
+replay. A `DRAFT_OFFLINE` leg is eligible only when its assigned authenticated
+actor, OFL identity, original acknowledgements, creation identity and unique
+creation receipt match. This does not mark the mission approved. Existing
+queued `saveMission` operations lack reliable acknowledgement and account
+evidence; they remain untouched for manual review.
 
 ### Phase 4B: offline communications (review build)
 

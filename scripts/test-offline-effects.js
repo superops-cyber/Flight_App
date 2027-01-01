@@ -177,14 +177,20 @@ function fixture() {
 }
 
 test('offline creation atomically appends a bound, idempotent solo or training mission', () => {
-  for (const empty of [true, false]) for (const training of [true, false]) {
+  for (const empty of [true, false]) for (const training of [true, false])
+    for (const suffix of ['abcdef0123456789abcdef0123456789', '1234567890abcdef1234567890abcdef', '12345']) {
     const s = fixture();
     if (empty) s.table('DB_Dispatch').splice(1);
-    s.table('DB_Aircraft')[0].push('AIRCRAFT_TYPE', 'ANNUAL DUE_(CVA)');
-    s.table('DB_Aircraft')[1].push('C206', '2027-06-01');
+    s.table('DB_Aircraft')[0].push('AIRCRAFT_TYPE', 'ANNUAL DUE_(CVA)', 'EMPTY_WEIGHT', 'EMPTY_ARM', 'MTOW',
+      'PILOT_SEAT_KGS', 'MID_SEAT_KGS', 'AFT_SEAT_KGS');
+    s.table('DB_Aircraft')[1].push('C206', '2027-06-01', 1000, 47, 1800, 13, 11, 10);
+    s.add('REF_Airframes', [['AIRCRAFT_TYPE', 'STATION_NAME', 'ARM'],
+      ['C206', 'PILOT', 36], ['C206', 'COPILOT', 38], ['C206', 'MID', 60], ['C206', 'AFT', 75]]);
+    s.add('REF_Envelopes', [['AIRCRAFT_TYPE', 'POINT_SEQUENCE', 'CG_ARM_X', 'WEIGHT_Y'],
+      ['C206', 1, 30, 1000], ['C206', 2, 60, 1000], ['C206', 3, 60, 1800], ['C206', 4, 30, 1800]]);
     s.add('DB_Pilot_Authorizations', [['PILOT_NAME', 'AIRCRAFT_TYPE', 'ROLE', 'STATUS', 'EXPIRY_DATE'],
       ['Test Pilot', 'C206', 'Operational', 'ACTIVE', '2027-01-01']]);
-    const id = 'OFL261220-' + crypto.randomUUID().replace(/-/g, '') + '-01';
+    const id = 'OFL261220-' + suffix + '-01';
     const op = { id: 'outbox_' + crypto.randomUUID(), method: 'createOfflineFlight', flightLegId: id,
       actorKey: s.context._offlineSyncDigest_([s.ss.getId(), s.actor.email]), queuedAt: at,
       args: [{ acknowledgements: { license: true, duty: true, runwayAuthorization: true },
@@ -215,7 +221,42 @@ test('offline creation atomically appends a bound, idempotent solo or training m
     assert.equal(restored.legs[0].flightLegId, id);
     assert.equal(restored.missionCreationId, receipt.missionCreationId);
     if (training) assert.equal(restored.meta.training.student, 'Test Student');
+    const baseline = s.context._offlineSyncBaseline_(s.ss, s.actor, id);
+    assert.equal(baseline.missionCreationId, receipt.missionCreationId);
+    assert.notEqual(baseline.revision, receipt.revision);
+    const ack = raw.offlineAcknowledgements;
+    raw.offlineAcknowledgements = { ...ack, license: false };
+    row[s.app.DISPATCH_COL.RAW_DATA] = JSON.stringify(raw);
     assert.throws(() => s.context._offlineSyncBaseline_(s.ss, s.actor, id), /not approved/);
+    raw.offlineAcknowledgements = ack;
+    row[s.app.DISPATCH_COL.RAW_DATA] = JSON.stringify(raw);
+    const receiptRow = s.table('OFFLINE_SYNC_REVIEW').find(entry => entry[0] === op.id);
+    receiptRow[9] = 'different-creation';
+    assert.throws(() => s.context._offlineSyncBaseline_(s.ss, s.actor, id), /not approved/);
+    receiptRow[9] = receipt.missionCreationId;
+    assert.throws(() => s.context._offlineSyncBaseline_(s.ss, { email: 'other@example.test', staffName: 'Other Pilot' }, id),
+      /not assigned/);
+    if (!empty) {
+      const scheduled = s.table('DB_Dispatch')[1], oldStatus = scheduled[s.app.DISPATCH_COL.STATUS];
+      scheduled[s.app.DISPATCH_COL.STATUS] = 'DRAFT_OFFLINE';
+      assert.throws(() => s.context._offlineSyncBaseline_(s.ss, s.actor, A), /not approved/);
+      scheduled[s.app.DISPATCH_COL.STATUS] = oldStatus;
+    }
+    const brief = s.brief(id);
+    brief.actualLoadJSON = JSON.stringify({ pilot: 'Test Pilot', copilot: training ? 'Test Student' : '' });
+    const briefing = { ...s.operation('saveMissionToLog', [brief], id), missionCreationId: receipt.missionCreationId };
+    const savedBriefing = s.apply(briefing);
+    assert.equal(savedBriefing.status, 'persisted', savedBriefing.error);
+    assert.equal(s.apply(briefing).duplicate, true);
+    const wb = s.context._initializeWBFromSpreadsheet_(s.ss, id);
+    Object.values(wb.seats).forEach(seat => {
+      if (seat.passenger) { seat.passenger.actualWeight = seat.passenger.weight; seat.passenger.verified = true; }
+    });
+    const wbOp = { ...s.operation('saveWBToLog', [id, wb], id), missionCreationId: receipt.missionCreationId };
+    const savedWb = s.apply(wbOp);
+    assert.equal(savedWb.status, 'persisted', savedWb.error);
+    assert.equal(s.apply(wbOp).duplicate, true);
+    assert.equal(s.table('LOG_Flights').filter(logRow => logRow[0] === id).length, 1);
     const altered = clone(op); altered.args[0].mission.notes = 'different';
     const saved = s.snapshot();
     assert.equal(s.context.pwaOfflineSyncAPI('createOfflineFlight', [altered]).status, 'conflict');

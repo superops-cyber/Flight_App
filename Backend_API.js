@@ -154,7 +154,8 @@ function doPost(e) {
       var action = String((body && body.action) || '').trim();
       var payload = body.payload; // Payload can be anything
 
-      const syncActions = ['flightSyncReady', 'getFlightSyncBaseline', 'applyFlightSyncOperation', 'getFlightSyncReview',
+      const syncActions = ['flightSyncReady', 'getFlightSyncBaseline', 'applyFlightSyncOperation', 'createOfflineFlight',
+        'reconcileFlightSyncOperation', 'getFlightSyncReview',
         'deliverFlightNotification', 'resolveFlightNotification',
         'getFlightLogData', 'getFlightRouteData', 'initializeWB'];
       if (action === 'flightSyncConnectivityProbe') {
@@ -168,8 +169,20 @@ function doPost(e) {
         if (action === 'flightSyncReady') {
           _offlineSyncLedger_(ss);
           result = { authenticated: true, protocol: 1 };
-        } else if (action === 'applyFlightSyncOperation') result = _offlineSyncApply_(ss, actor, args[0]);
-        else if (action === 'getFlightSyncBaseline') result = _offlineSyncBaseline_(ss, actor, args[0]);
+        } else if (['createOfflineFlight', 'reconcileFlightSyncOperation'].includes(action)) {
+          result = args[0]?.actorKey !== _offlineSyncDigest_([ss.getId(), actor.email])
+            ? { status: 'conflict', error: 'Queued operation has no matching authenticated account and spreadsheet binding.' }
+            : action === 'createOfflineFlight' ? _offlineSyncCreateFlight_(ss, actor, args[0])
+              : _offlineSyncReconcile_(ss, actor, args[0]);
+        } else if (action === 'applyFlightSyncOperation') {
+          result = /^OFL\d{6}-/.test(String(args[0]?.flightLegId || '')) &&
+            args[0]?.actorKey !== _offlineSyncDigest_([ss.getId(), actor.email])
+            ? { status: 'conflict', error: 'Queued operation has no matching authenticated account and spreadsheet binding.' }
+            : _offlineSyncApply_(ss, actor, args[0]);
+        }
+        else if (action === 'getFlightSyncBaseline') result = {
+          ..._offlineSyncBaseline_(ss, actor, args[0]), actorKey: _offlineSyncDigest_([ss.getId(), actor.email])
+        };
         else if (action === 'getFlightSyncReview') result = _offlineSyncReview_(ss, actor);
         else if (action === 'deliverFlightNotification') result = _offlineNotificationDeliver_(ss, actor, args[0]);
         else if (action === 'resolveFlightNotification') result = _offlineNotificationResolve_(ss, actor, args[0]);
