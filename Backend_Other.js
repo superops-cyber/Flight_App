@@ -1346,21 +1346,28 @@ function deleteToolsSheetRecord(kind, rowNumber) {
   }
 }
 
-function addWaterRunwayToDatabase(data) {
+function addWaterRunwayToDatabase(data, context) {
+  if (!context) {
+    var lock = LockService.getScriptLock();
+    if (!lock.tryLock(5000)) return { success: false, error: 'Outro cadastro está em andamento. Tente novamente.' };
+    try { return addWaterRunwayToDatabase(data, { ss: SpreadsheetApp.getActiveSpreadsheet() }); }
+    finally { lock.releaseLock(); }
+  }
   try {
     var payload = (data && typeof data === 'object') ? data : {};
     var icao = String(payload.icao || '').trim().toUpperCase();
     var pair = String(payload.runwayPair || '').trim().toUpperCase();
     var nameRaw = String(payload.waterName || '').trim();
     var communityRaw = String(payload.communityName || payload.community || '').trim();
-    var elev = Number(payload.elevationFt);
-    var midpointLat = Number(payload.midpointLat);
-    var midpointLon = Number(payload.midpointLon);
+    var elev = payload.elevationFt == null || payload.elevationFt === '' ? NaN : Number(payload.elevationFt);
+    var midpointLat = payload.midpointLat == null || payload.midpointLat === '' ? NaN : Number(payload.midpointLat);
+    var midpointLon = payload.midpointLon == null || payload.midpointLon === '' ? NaN : Number(payload.midpointLon);
     var runwayLengthM = Number(payload.runwayLengthM);
     var runwayWidthM = Number(payload.runwayWidthM);
 
     function waterAutoName_(rawName) {
-      var cleaned = String(rawName || '').trim().replace(/\s+/g, '-').replace(/[^A-Za-z0-9\-]/g, '').toUpperCase();
+      var cleaned = String(rawName || '').trim().replace(/^W-/i, '').normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, '-').replace(/[^A-Za-z0-9\-]/g, '').toUpperCase();
       return 'W-' + (cleaned || 'UNNAMED');
     }
     function normalizeHeading_(deg) {
@@ -1388,39 +1395,32 @@ function addWaterRunwayToDatabase(data) {
         if (!isFinite(h)) return [];
         out.push(h);
       }
-      if (out.length === 1) {
-        out.push(normalizeHeading_(out[0] + 180));
-      }
-      return out.slice(0, 2);
+      return out;
     }
 
-    if (!icao) return { success: false, error: 'ICAO is required' };
     if (!nameRaw) return { success: false, error: 'Water runway name is required' };
     if (!isFinite(elev)) return { success: false, error: 'Elevation (ft) is required' };
-    if (!isFinite(midpointLat) || !isFinite(midpointLon)) return { success: false, error: 'Midpoint coordinates are required' };
+    if (!isFinite(midpointLat) || Math.abs(midpointLat) > 90 || !isFinite(midpointLon) || Math.abs(midpointLon) > 180) return { success: false, error: 'Midpoint coordinates are invalid' };
 
     var headings = parseHeadings_(payload.runwayHeadings);
-    if (!pair && headings.length >= 2) {
-      var identA = headingToIdent_(headings[0]);
-      var identB = headingToIdent_(headings[1]);
-      if (identA && identB) pair = identA + '/' + identB;
-    }
-    if (!/^\d{2}\/\d{2}$/.test(pair)) return { success: false, error: 'runwayPair must be like 01/19 (or provide valid runwayHeadings)' };
-
-    var parts = pair.split('/').map(function(p) { return String(p || '').trim().toUpperCase(); }).filter(Boolean);
-    if (parts.length !== 2) return { success: false, error: 'Invalid runway pair' };
+    var rawDesignators = String(payload.runwayDesignators || pair || '').trim();
+    if (!rawDesignators && headings.length) rawDesignators = headings.map(headingToIdent_).join(',');
+    if (!rawDesignators) return { success: false, error: 'Informe ao menos uma cabeceira.' };
+    var parts = rawDesignators.split(/[,\/]/).map(_airportRegistrationRunway_);
+    if (new Set(parts).size !== parts.length) return { success: false, error: 'Cabeceira repetida.' };
+    pair = parts.join('/');
 
     var waterNameSource = nameRaw || communityRaw;
     var name = waterAutoName_(waterNameSource);
+    if (name === 'W-UNNAMED') return { success: false, error: 'Nome da comunidade inválido.' };
+    var generatedCode = !icao;
+    if (generatedCode) icao = name;
     var community = String(communityRaw || '').trim().toUpperCase();
 
     var headingByIdent = {};
-    if (headings.length >= 2) {
-      headingByIdent[parts[0]] = headings[0];
-      headingByIdent[parts[1]] = headings[1];
-    }
+    if (headings.length === parts.length) parts.forEach(function(ident, index) { headingByIdent[ident] = headings[index]; });
 
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var ss = context.ss;
     var sheet = getRequiredSheet_(ss, APP_SHEETS.AIRPORTS, 'addWaterRunwayToDatabase');
     var values = sheet.getDataRange().getValues();
     if (!values || !values.length) return { success: false, error: 'DB_Airports header row missing' };
@@ -1459,9 +1459,28 @@ function addWaterRunwayToDatabase(data) {
     for (var r = 1; r < values.length; r++) {
       var rowIcao = String(values[r][idxIcao] || '').trim().toUpperCase();
       if (rowIcao !== icao) continue;
+      if (generatedCode && (idxName < 0 || idxLat < 0 || idxLon < 0 ||
+          String(values[r][idxName] || '').trim().toUpperCase() !== name ||
+          Number(values[r][idxLat]) !== midpointLat || Number(values[r][idxLon]) !== midpointLon)) {
+        return { success: false, error: 'Código interno já usado por outra localidade; revisão necessária.' };
+      }
       var rowRwy = String(values[r][idxRwy] || '').trim().toUpperCase();
       if (!rowRwy) continue;
       existingByIdent[rowRwy] = r + 1;
+    }
+
+    for (var c = 0; c < parts.length; c++) {
+      if (!existingByIdent[parts[c]]) continue;
+      var existing = values[existingByIdent[parts[c]] - 1];
+      var checks = [[idxName, name], [idxLat, midpointLat], [idxLon, midpointLon], [idxElev, elev]];
+      if (isFinite(runwayLengthM) && runwayLengthM > 0) checks.push([idxLength, runwayLengthM]);
+      if (isFinite(runwayWidthM) && runwayWidthM > 0) checks.push([idxWidth, runwayWidthM]);
+      if (checks.some(function(check) {
+        var old = check[0] >= 0 ? existing[check[0]] : '';
+        if (old === '' || old == null) return false;
+        return typeof check[1] === 'number' ? Number(old) !== check[1]
+          : String(old).trim().toUpperCase() !== check[1];
+      })) return { success: false, error: 'Cabeceira já cadastrada com dados diferentes; revisão necessária.' };
     }
 
     var nowIso = new Date().toISOString();

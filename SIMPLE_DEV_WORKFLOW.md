@@ -72,8 +72,8 @@ npm run release:deploy:legacy
 
 ### Reference-data review build
 
-The prepared reference-data builds are `flightdeck-2026.12.31.6`,
-`flightdeck-shell-v26` and `offline-api-2026.12.31.6`. A verified package can
+The prepared reference-data builds are `flightdeck-2026.12.31.7`,
+`flightdeck-shell-v27` and `offline-api-2026.12.31.7`. A verified package can
 contain no scheduled missions; reference completeness and mission-specific
 checks remain separate. The export reads aircraft and crew references without
 filtering them by scheduled missions. It includes aircraft records, stations,
@@ -200,6 +200,34 @@ The PWA retains the verified submission receipt and local source operations.
 The backend rejects a submission or resulting load JSON over 49,000 characters;
 the PWA preserves rejected submissions and their original local evidence for
 review. Retained source operations also consume device storage.
+
+### Independent data-entry tool synchronization
+
+The review backend exposes `applyToolSyncOperation` and
+`reconcileToolSyncOperation` through the existing authenticated Execution API.
+Set the script property `ENABLE_OFFLINE_TOOL_SYNC` to `1` only when tool writes
+are explicitly approved. The property is disabled by default and independent of
+`ENABLE_OFFLINE_FLIGHT_SYNC`. The configured development spreadsheet must have
+the existing `OFFLINE_SYNC_REVIEW` receipt ledger and Sheets API access.
+
+Waypoint and water-runway operations are stored in the separate
+`mba_tool_sync_v1` local queue, bound to the authenticated spreadsheet and
+account. The PWA sends the original operation automatically after authentication
+when the backend advertises the tool capability and enables its switch. It
+retains a verified receipt after an atomic spreadsheet batch. Conflicts and
+uncertain outcomes remain on the device; old entries in the flight outbox are
+not converted or replayed. The tool queue and receipt history consume local
+storage and must not be cleared while records need review.
+Use one PWA tab at a time for tool entry and synchronization: the localStorage
+queue does not coordinate concurrent read-modify-write operations across tabs.
+The older `build_offline.py` generator does not include the current PWA OAuth
+and tool-queue architecture; use the reviewed PWA repository, not that legacy
+output, for this functionality.
+
+When no ICAO is supplied for a water runway, the existing `W-` name convention
+is also used as its internal airport lookup code. A code collision with a
+different recorded location is rejected for review. Runway designators are
+explicit; no reciprocal direction is inferred by this tool.
 
 ### Retired offline flight creation API
 

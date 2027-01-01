@@ -167,20 +167,26 @@ function saveToolsFlightFollowConfig(payload) {
   }
 }
 
-function addWaypointToDatabase(data) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+function addWaypointToDatabase(data, context) {
+  if (!context) {
+    const lock = LockService.getScriptLock();
+    if (!lock.tryLock(5000)) throw new Error('Outro cadastro está em andamento. Tente novamente.');
+    try { return addWaypointToDatabase(data, { ss: SpreadsheetApp.getActiveSpreadsheet() }); }
+    finally { lock.releaseLock(); }
+  }
+  const ss = context.ss;
   const sheet = getRequiredSheet_(ss, APP_SHEETS.WAYPOINTS, 'addWaypointToDatabase');
 
   if (!data) throw new Error('Waypoint payload is required');
 
   const wpId = String(data.wp_id || '').trim().toUpperCase();
-  const lat = parseFloat(data.latitude);
-  const lon = parseFloat(data.longitude);
+  const lat = data.latitude === '' || data.latitude == null ? NaN : Number(data.latitude);
+  const lon = data.longitude === '' || data.longitude == null ? NaN : Number(data.longitude);
   const type = String(data.type || '').trim().toUpperCase();
 
   if (!wpId) throw new Error('WP_ID is required');
-  if (isNaN(lat) || lat < -90 || lat > 90) throw new Error('LATITUDE must be between -90 and 90');
-  if (isNaN(lon) || lon < -180 || lon > 180) throw new Error('LONGITUDE must be between -180 and 180');
+  if (!isFinite(lat) || lat < -90 || lat > 90) throw new Error('LATITUDE must be between -90 and 90');
+  if (!isFinite(lon) || lon < -180 || lon > 180) throw new Error('LONGITUDE must be between -180 and 180');
   if (type !== 'FIX') throw new Error('TYPE must be FIX');
 
   const dataRange = sheet.getDataRange();

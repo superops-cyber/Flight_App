@@ -292,7 +292,7 @@
     <button class="tools-action-btn" onclick="toolsOpenPanel('pax')"><i class="material-icons">person_add</i><span>Add Passenger</span></button>
     <button class="tools-action-btn" onclick="toolsOpenPassengerEditor()"><i class="material-icons">manage_accounts</i><span>Edit Passenger</span></button>
     <button class="tools-action-btn" onclick="toolsOpenPanel('fuel')"><i class="material-icons">local_gas_station</i><span>Fuel Cache</span></button>
-    <button class="tools-action-btn" onclick="toolsOpenPanel('waypoint')"><i class="material-icons">add_location</i><span>Add Waypoint</span></button>
+    <button class="tools-action-btn" onclick="toolsOpenPanel('waypoint')"><i class="material-icons">add_location</i><span>Cadastrar waypoint ou pista de água</span></button>
     <button class="tools-action-btn" onclick="toolsOpenPanel('airports')"><i class="material-icons">flight_land</i><span>Airports</span></button>
     <button class="tools-action-btn" onclick="toolsOpenReportsPanel()"><i class="material-icons">assessment</i><span>Reports</span></button>
     <button class="tools-action-btn" onclick="toolsOpenDiscrepancyPanel()"><i class="material-icons">report_problem</i><span>Report Discrepancy</span></button>
@@ -416,46 +416,39 @@
   <!-- Waypoint Panel -->
   <div id="tools-panel-waypoint" class="tools-panel">
     <div class="tools-panel-header">
-      <h3 class="tools-panel-title">Waypoint Admin</h3>
+      <h3 class="tools-panel-title">Cadastrar waypoint ou pista de água</h3>
       <button class="tools-panel-close" onclick="toolsClosePanel('waypoint')">&times;</button>
     </div>
     <div id="tools-wp-kind-chooser" style="display:flex; gap:8px; margin-bottom:10px;">
       <button type="button" class="btn-ta" style="flex:1;" onclick="toolsChooseWaypointKind_('FIX')">FIX</button>
-      <button type="button" class="btn-ta" style="flex:1; background:#00695c;" onclick="toolsChooseWaypointKind_('WATER')">WATER</button>
+      <button type="button" class="btn-ta" style="flex:1; background:#00695c;" onclick="toolsChooseWaypointKind_('WATER')">PISTA DE ÁGUA</button>
     </div>
-    <div id="tools-wp-type-banner" style="display:none; margin:0 0 8px 0; padding:6px 10px; border-radius:8px; background:#e3f2fd; color:#0b5394; font-size:0.78rem; font-weight:900;">Type: FIX</div>
-    <p style="margin:0 0 10px 0;font-size:0.78rem;color:#555;">Accepts decimal <code>-2.1234</code>, DMS <code>S 06 05 22</code>, or decimal-minutes <code>S 6 5.383</code></p>
+    <div id="tools-wp-type-banner" style="display:none; margin:0 0 8px 0; padding:6px 10px; border-radius:8px; background:#e3f2fd; color:#0b5394; font-size:0.78rem; font-weight:900;">Tipo: FIX</div>
+    <p style="margin:0 0 10px 0;font-size:0.78rem;color:#555;">Informe latitude e longitude juntas, por exemplo <code>-3.5, -60.25</code> ou <code>3°30'S 60°15'W</code>. Para vírgula decimal, separe por ponto e vírgula.</p>
     <div id="tools-wp-fix-fields">
-    <div class="tools-field"><label for="tools-wp-id">Waypoint ID</label><input id="tools-wp-id" type="text" placeholder="WP_NORTH01"></div>
-    <div class="tools-row">
-      <div class="tools-field"><label for="tools-wp-lat">Latitude</label><input id="tools-wp-lat" type="text" placeholder="e.g. S 06 05 22" oninput="toolsUpdateWaypointPreview()"></div>
-      <div class="tools-field"><label for="tools-wp-lon">Longitude</label><input id="tools-wp-lon" type="text" placeholder="e.g. W 060 12 34" oninput="toolsUpdateWaypointPreview()"></div>
-    </div>
+    <div class="tools-field"><label for="tools-wp-id">Identificação do waypoint</label><input id="tools-wp-id" type="text"><span id="tools-wp-examples"></span></div>
     </div>
     <div id="tools-wp-water-fields" style="display:none;">
       <div class="tools-row">
-        <div class="tools-field"><label for="tools-wp-water-icao">Airport ICAO</label><input id="tools-wp-water-icao" type="text" placeholder="e.g. SWNK"></div>
-        <div class="tools-field"><label for="tools-wp-water-pair">Runway Pair</label><input id="tools-wp-water-pair" type="text" placeholder="e.g. 01/19"></div>
+        <div class="tools-field"><label for="tools-wp-water-icao">ICAO (opcional)</label><input id="tools-wp-water-icao" type="text"></div>
+        <div class="tools-field"><label for="tools-wp-water-pair">Cabeceiras (separadas por vírgula)</label><input id="tools-wp-water-pair" type="text" placeholder="09, 27, 18L"></div>
       </div>
       <div class="tools-row">
-        <div class="tools-field"><label for="tools-wp-water-name">Water Name</label><input id="tools-wp-water-name" type="text" placeholder="e.g. Araca"></div>
-        <div class="tools-field"><label for="tools-wp-water-community">Community</label><input id="tools-wp-water-community" type="text" placeholder="Optional"></div>
+        <div class="tools-field"><label for="tools-wp-water-name">Nome da comunidade ou pista</label><input id="tools-wp-water-name" type="text"></div>
+        <div class="tools-field"><label for="tools-wp-water-community">Comunidade (opcional)</label><input id="tools-wp-water-community" type="text"></div>
       </div>
       <div class="tools-row">
-        <div class="tools-field"><label for="tools-wp-water-elev">Elevation (ft)</label><input id="tools-wp-water-elev" type="number" inputmode="numeric" min="0" placeholder="e.g. 1200"></div>
-        <div class="tools-field"><label for="tools-wp-water-length">Runway Length (m)</label><input id="tools-wp-water-length" type="number" inputmode="decimal" min="1" placeholder="Optional"></div>
+        <div class="tools-field"><label for="tools-wp-water-elev">Elevação (pés)</label><input id="tools-wp-water-elev" type="number" inputmode="numeric" min="0"></div>
+        <div class="tools-field"><label for="tools-wp-water-length">Comprimento (m, opcional)</label><input id="tools-wp-water-length" type="number" inputmode="decimal" min="1"></div>
       </div>
-      <div class="tools-row">
-        <div class="tools-field"><label for="tools-wp-water-lat">Midpoint Latitude</label><input id="tools-wp-water-lat" type="text" placeholder="e.g. S 06 05 22" oninput="toolsUpdateWaypointPreview()"></div>
-        <div class="tools-field"><label for="tools-wp-water-lon">Midpoint Longitude</label><input id="tools-wp-water-lon" type="text" placeholder="e.g. W 060 12 34" oninput="toolsUpdateWaypointPreview()"></div>
-      </div>
-      <div class="tools-field"><label for="tools-wp-water-width">Runway Width (m)</label><input id="tools-wp-water-width" type="number" inputmode="decimal" min="1" placeholder="Optional"></div>
+      <div class="tools-field"><label for="tools-wp-water-width">Largura (m, opcional)</label><input id="tools-wp-water-width" type="number" inputmode="decimal" min="1"></div>
     </div>
+    <div class="tools-field"><label for="tools-wp-coordinates">Coordenadas (latitude, longitude)</label><input id="tools-wp-coordinates" type="text" oninput="toolsUpdateWaypointPreview()"></div>
     <div id="tools-wp-preview-map"></div>
     <div id="tools-wp-preview-coords"></div>
     <div class="tools-btn-row">
-      <button class="btn-tp" onclick="toolsSaveWaypoint()">SAVE WAYPOINT</button>
-      <button class="btn-ts" onclick="toolsClearWaypointForm()">CLEAR</button>
+      <button class="btn-tp" onclick="toolsSaveWaypoint()">SALVAR</button>
+      <button class="btn-ts" onclick="toolsClearWaypointForm()">LIMPAR</button>
     </div>
   </div>
 
@@ -10479,11 +10472,10 @@
     var script=document.createElement('script');script.id='tools-wp-leaflet-js';script.src='https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';script.onload=cb;document.head.appendChild(script);
   }
   function toolsUpdateWaypointPreview(){
-    var mode=String(_toolsWaypointMode||'').toUpperCase();
-    var latId=mode==='WATER'?'tools-wp-water-lat':'tools-wp-lat';
-    var lonId=mode==='WATER'?'tools-wp-water-lon':'tools-wp-lon';
-    var lat=toolsParseCoordinate_(((document.getElementById(latId)||{}).value||''));
-    var lon=toolsParseCoordinate_(((document.getElementById(lonId)||{}).value||''));
+    var point;
+    try { point=window.parseToolCoordinates(document.getElementById('tools-wp-coordinates').value); }
+    catch(error) { point=null; }
+    var lat=point?point.latitude:NaN,lon=point?point.longitude:NaN;
     var mapEl=document.getElementById('tools-wp-preview-map'),crdEl=document.getElementById('tools-wp-preview-coords');
     if(!mapEl||!crdEl)return;
     if(isNaN(lat)||isNaN(lon)||lat<-90||lat>90||lon<-180||lon>180){mapEl.style.display='none';crdEl.style.display='none';return;}
@@ -10503,7 +10495,7 @@
     var fixWrap=document.getElementById('tools-wp-fix-fields');
     var waterWrap=document.getElementById('tools-wp-water-fields');
     if(chooser)chooser.style.display='none';
-    if(banner){banner.style.display='block';banner.textContent='Type: '+(mode==='WATER'?'WATER RUNWAY':'FIX');}
+    if(banner){banner.style.display='block';banner.textContent='Tipo: '+(mode==='WATER'?'pista de água':'waypoint');}
     if(fixWrap)fixWrap.style.display=mode==='FIX'?'':'none';
     if(waterWrap)waterWrap.style.display=mode==='WATER'?'':'none';
     toolsUpdateWaypointPreview();
@@ -10520,48 +10512,48 @@
     if(waterWrap)waterWrap.style.display='none';
     var mp=document.getElementById('tools-wp-preview-map');if(mp)mp.style.display='none';
     var c=document.getElementById('tools-wp-preview-coords');if(c)c.style.display='none';
+    var examples=document.getElementById('tools-wp-examples');
+    var ids=(toolsGetData_().waypoints||[]).map(function(w){return String(w.wp_id||'').trim();}).filter(Boolean).slice(0,4);
+    if(examples)examples.textContent=ids.length?'Exemplos existentes: '+ids.join(', '):'Nenhum waypoint disponível.';
   }
   function toolsClearWaypointForm(){
-    ['tools-wp-id','tools-wp-lat','tools-wp-lon','tools-wp-water-icao','tools-wp-water-pair','tools-wp-water-name','tools-wp-water-community','tools-wp-water-elev','tools-wp-water-lat','tools-wp-water-lon','tools-wp-water-length','tools-wp-water-width'].forEach(function(id){var e=document.getElementById(id);if(e)e.value='';});
+    ['tools-wp-id','tools-wp-coordinates','tools-wp-water-icao','tools-wp-water-pair','tools-wp-water-name','tools-wp-water-community','tools-wp-water-elev','tools-wp-water-length','tools-wp-water-width'].forEach(function(id){var e=document.getElementById(id);if(e)e.value='';});
     toolsPrepareWaypointPanel_();
   }
   function toolsSaveWaypoint(){
     var mode=String(_toolsWaypointMode||'').toUpperCase();
-    if(mode!=='FIX'&&mode!=='WATER'){if(window.M)M.toast({html:'Choose FIX or WATER first.',classes:'orange'});return;}
+    if(mode!=='FIX'&&mode!=='WATER'){if(window.M)M.toast({html:'Escolha waypoint ou pista de água.',classes:'orange'});return;}
+    var point;
+    try { point=window.parseToolCoordinates(document.getElementById('tools-wp-coordinates').value); }
+    catch(error) { if(window.M)M.toast({html:error.message,classes:'orange'});return; }
     if(mode==='WATER'){
       var waterPayload={
         icao:String(((document.getElementById('tools-wp-water-icao')||{}).value||'')).trim().toUpperCase(),
-        runwayPair:String(((document.getElementById('tools-wp-water-pair')||{}).value||'')).trim().toUpperCase(),
+        runwayDesignators:String(((document.getElementById('tools-wp-water-pair')||{}).value||'')).trim().toUpperCase(),
         waterName:String(((document.getElementById('tools-wp-water-name')||{}).value||'')).trim(),
         communityName:String(((document.getElementById('tools-wp-water-community')||{}).value||'')).trim(),
         elevationFt:Number(((document.getElementById('tools-wp-water-elev')||{}).value||NaN)),
-        midpointLat:toolsParseCoordinate_(((document.getElementById('tools-wp-water-lat')||{}).value||'')),
-        midpointLon:toolsParseCoordinate_(((document.getElementById('tools-wp-water-lon')||{}).value||'')),
+        midpointLat:point.latitude,
+        midpointLon:point.longitude,
         runwayLengthM:Number(((document.getElementById('tools-wp-water-length')||{}).value||NaN)),
         runwayWidthM:Number(((document.getElementById('tools-wp-water-width')||{}).value||NaN))
       };
-      if(!waterPayload.icao){if(window.M)M.toast({html:'ICAO required',classes:'orange'});return;}
-      if(!/^\d{2}\/\d{2}$/.test(waterPayload.runwayPair)){if(window.M)M.toast({html:'Runway pair must be like 01/19',classes:'orange'});return;}
-      if(!waterPayload.waterName){if(window.M)M.toast({html:'Water name is required',classes:'orange'});return;}
-      if(!isFinite(waterPayload.elevationFt)){if(window.M)M.toast({html:'Elevation (ft) is required',classes:'orange'});return;}
-      if(isNaN(waterPayload.midpointLat)||waterPayload.midpointLat<-90||waterPayload.midpointLat>90){if(window.M)M.toast({html:'Invalid midpoint latitude',classes:'orange'});return;}
-      if(isNaN(waterPayload.midpointLon)||waterPayload.midpointLon<-180||waterPayload.midpointLon>180){if(window.M)M.toast({html:'Invalid midpoint longitude',classes:'orange'});return;}
+      if(!waterPayload.runwayDesignators){if(window.M)M.toast({html:'Informe as cabeceiras.',classes:'orange'});return;}
+      if(!waterPayload.waterName){if(window.M)M.toast({html:'Informe o nome.',classes:'orange'});return;}
+      if(!isFinite(waterPayload.elevationFt)){if(window.M)M.toast({html:'Informe a elevação em pés.',classes:'orange'});return;}
       google.script.run
-        .withSuccessHandler(function(res){if(res&&res.success){if(window.M)M.toast({html:'Water runway saved: '+waterPayload.icao+' '+waterPayload.runwayPair,classes:'green'});toolsClearWaypointForm();}else{if(window.M)M.toast({html:(res&&res.error)?res.error:'Failed to save water runway',classes:'red'});}})
-        .withFailureHandler(function(err){if(window.M)M.toast({html:'Error: '+(err&&err.message?err.message:String(err)),classes:'red'});})
+        .withSuccessHandler(function(res){if(res&&res.success){if(window.M)M.toast({html:'Pista de água cadastrada: '+res.icao,classes:'green'});toolsClearWaypointForm();}else{if(window.M)M.toast({html:(res&&res.error)?res.error:'Cadastro não salvo',classes:'red'});}})
+        .withFailureHandler(function(err){if(window.M)M.toast({html:'Erro: '+(err&&err.message?err.message:String(err)),classes:'red'});})
         .addWaterRunwayToDatabase(waterPayload);
       return;
     }
     var wpId=String(((document.getElementById('tools-wp-id')||{}).value||'')).trim().toUpperCase();
-    var lat=toolsParseCoordinate_(((document.getElementById('tools-wp-lat')||{}).value||''));
-    var lon=toolsParseCoordinate_(((document.getElementById('tools-wp-lon')||{}).value||''));
-    if(!wpId){if(window.M)M.toast({html:'Waypoint ID required',classes:'orange'});return;}
-    if(isNaN(lat)||lat<-90||lat>90){if(window.M)M.toast({html:'Invalid latitude',classes:'orange'});return;}
-    if(isNaN(lon)||lon<-180||lon>180){if(window.M)M.toast({html:'Invalid longitude',classes:'orange'});return;}
+    var lat=point.latitude,lon=point.longitude;
+    if(!wpId){if(window.M)M.toast({html:'Informe a identificação do waypoint.',classes:'orange'});return;}
     var payload={wp_id:wpId,latitude:lat,longitude:lon,type:'FIX'};
     google.script.run
-      .withSuccessHandler(function(res){if(res&&res.success){if(window.M)M.toast({html:'Waypoint saved: '+wpId,classes:'green'});toolsClearWaypointForm();}else{if(window.M)M.toast({html:'Failed to save waypoint',classes:'red'});}})
-      .withFailureHandler(function(err){if(window.M)M.toast({html:'Error: '+(err&&err.message?err.message:String(err)),classes:'red'});})
+      .withSuccessHandler(function(res){if(res&&res.success){if(window.M)M.toast({html:'Waypoint cadastrado: '+wpId,classes:'green'});toolsClearWaypointForm();}else{if(window.M)M.toast({html:'Cadastro não salvo',classes:'red'});}})
+      .withFailureHandler(function(err){if(window.M)M.toast({html:'Erro: '+(err&&err.message?err.message:String(err)),classes:'red'});})
       .addWaypointToDatabase(payload);
   }
 
