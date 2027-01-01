@@ -72,23 +72,25 @@ npm run release:deploy:legacy
 
 ### Reference-data review build
 
-The prepared reference-data builds are `flightdeck-2026.12.31.2`,
-`flightdeck-shell-v22` and `offline-api-2026.12.31.2`. A verified package can
+The prepared reference-data builds are `flightdeck-2026.12.31.3`,
+`flightdeck-shell-v23` and `offline-api-2026.12.31.3`. A verified package can
 contain no scheduled missions; reference completeness and mission-specific
 checks remain separate. The export reads aircraft and crew references without
 filtering them by scheduled missions. It includes aircraft records, stations,
 CG envelopes, airport records, performance tables and pilot authorizations.
 Missing required references are reported rather than silently treated as
-ready. A reference-only refresh does not remove or rebind queued operations.
+ready. A reference-only refresh reconciles confirmed scheduled cancellations
+without removing or rebinding unrelated queued operations.
 
 Offline Flight retains the existing pilot acknowledgements. Local-to-server
 identity mapping for a newly created offline flight is not part of this build;
 do not treat a locally queued draft as synchronized. Scheduled-flight approval
-and aircraft checks are unchanged. Raw station and performance reference tables
-are cached, but a reference-only package does not create per-flight W&B payloads
-or airport/type performance setups. A new local flight without a previously
-verified W&B configuration is blocked from initializing W&B rather than using
-estimated station arms.
+and aircraft checks are unchanged. A new local flight initializes W&B and
+performance from cached aircraft, station, envelope, airport and performance
+references. W&B is blocked if required aircraft or crew data is missing or
+if saved flight configuration differs from the current references; no estimated
+station arms or aircraft weights are substituted. The online W&B initializer
+uses the aircraft's `BURN_LPH` when `FUEL_BURN_PER_HOUR` is absent.
 
 ### Phase 4B: offline communications (review build)
 

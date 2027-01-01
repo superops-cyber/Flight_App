@@ -1379,7 +1379,7 @@ function _initializeWBFromSpreadsheet_(ss, flightId) {
       Empty_Weight: toNum(aircraftObj.EMPTY_WEIGHT, 0),
       Empty_Arm: toNum(aircraftObj.EMPTY_ARM, 0),
       MTOW: toNum(aircraftObj.MTOW, 0),
-      Fuel_Burn_Per_Hour: toNum(aircraftObj.FUEL_BURN_PER_HOUR, 12)
+      Fuel_Burn_Per_Hour: toNum(aircraftObj.FUEL_BURN_PER_HOUR, toNum(aircraftObj.BURN_LPH, 12))
     },
     envelopeData: envelopeData,
     items: items,

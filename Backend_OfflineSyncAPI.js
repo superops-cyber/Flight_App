@@ -21,7 +21,7 @@ function pwaOfflineSyncAPI(action, args) {
     if (writesEnabled) _offlineSyncLedger_(ss);
     return { authenticated: true, protocol: 1, actorKey, writesEnabled,
       notificationsEnabled: writesEnabled && _offlineNotificationSettings_().enabled,
-      backendVersion: 'offline-api-2026.12.31.2' };
+      backendVersion: 'offline-api-2026.12.31.3' };
   }
   if (action === 'getFlightSyncBaseline') {
     return { ..._offlineSyncBaseline_(ss, actor, args[0]), actorKey };

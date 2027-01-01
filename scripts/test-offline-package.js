@@ -280,6 +280,18 @@ test('Asfalto follows the available paved surface option without inventing dry o
   }
 });
 
+test('W&B uses the aircraft burn reference and preserves the explicit legacy field', () => {
+  const tables = fixture(1);
+  const aircraft = tables.DB_Aircraft;
+  const burnIndex = aircraft[0].indexOf('BURN_LPH');
+  const h = harness(tables);
+  assert.equal(h.context._initializeWBFromSpreadsheet_(h.ss, 'ADS26-001-01').airframeData.Fuel_Burn_Per_Hour, aircraft[1][burnIndex]);
+  aircraft[0].push('FUEL_BURN_PER_HOUR');
+  aircraft.slice(1).forEach(row => row.push(35));
+  assert.equal(h.context._initializeWBFromSpreadsheet_(h.ss, 'ADS26-001-01').airframeData.Fuel_Burn_Per_Hour, 35);
+  assert.deepEqual(h.writes, []);
+});
+
 test('real readers export all missions and legs beyond the dashboard limit, with shared references', () => {
   const tables = fixture(18);
   const before = JSON.stringify(tables);
