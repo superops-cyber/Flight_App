@@ -5601,9 +5601,9 @@ function getRunwayTakeoffHistory(icao, rwyIdent, limit, targetAircraft) {
   }
 }
 
-function getAircraftDocsForTools(tail) {
+function getAircraftDocsForTools(tail, context) {
   try {
-    var schema = _ensureAircraftDocsSheet_();
+    var schema = _ensureAircraftDocsSheet_(context && context.ss, !!context);
     var sh = schema.sheet;
     var idx = schema.idx;
     var rows = sh.getDataRange().getValues();
@@ -5626,6 +5626,7 @@ function getAircraftDocsForTools(tail) {
         docType: String(row[idx.DOC_TYPE] || '').trim(),
         docName: String(row[idx.DOC_NAME] || '').trim(),
         driveUrl: String(row[idx.DRIVE_URL] || '').trim(),
+        driveFileId: String(row[idx.DRIVE_FILE_ID] || '').trim(),
         required: _aircraftDocsFlag_(row[idx.REQUIRED]) === 'Y',
         critical: _aircraftDocsFlag_(row[idx.CRITICAL]) === 'Y',
         revision: String(row[idx.REVISION] || '').trim(),
@@ -5648,7 +5649,7 @@ function getAircraftDocsForTools(tail) {
     return {
       success: true,
       tail: targetTail,
-      aircraftRegs: _aircraftDocsListAircraftRegs_(),
+      aircraftRegs: _aircraftDocsListAircraftRegs_(context && context.ss),
       folderUrl: targetTail ? _aircraftDocsFolderUrlForTail_(targetTail) : '',
       lastVerifiedOffline: lastVerified,
       docs: docs

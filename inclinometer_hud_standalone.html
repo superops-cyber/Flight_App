@@ -208,6 +208,7 @@
       stream: null,
       orientationBound: false,
       storageKey: new URLSearchParams(location.search).get('storageKey') || 'missionBriefing.inclinometerResult',
+      resultUnit: new URLSearchParams(location.search).get('unit') || 'degrees',
       returnUrl: new URLSearchParams(location.search).get('returnUrl') || '',
       targetInputId: new URLSearchParams(location.search).get('targetInputId') || 'angleInput',
       saveLabel: new URLSearchParams(location.search).get('saveLabel') || 'Save angle'
@@ -320,7 +321,7 @@
     }
 
     function onOrientation(e) {
-      if (!e || typeof e.beta !== 'number') return;
+      if (!e || typeof e.beta !== 'number' || !Number.isFinite(e.beta)) return;
       state.rawBeta = Number(e.beta);
       const corrected = state.rawBeta - state.zeroOffset;
       state.smoothedPitch = state.smoothedPitch * 0.86 + corrected * 0.14;
@@ -352,7 +353,7 @@
     }
 
     async function requestMotionPermission() {
-      if (!window.DeviceOrientationEvent) return true;
+      if (!window.DeviceOrientationEvent) return false;
       try {
         if (typeof DeviceOrientationEvent.requestPermission === 'function') {
           return (await DeviceOrientationEvent.requestPermission()) === 'granted';
@@ -443,6 +444,7 @@
 
       // Reset calibration state for fresh open
       state.zeroOffset = 0;
+      state.rawBeta = null;
       state.smoothedPitch = 0;
       state.autoZeroed = false;
       state._samples = [];
@@ -465,7 +467,7 @@
 
       const granted = await requestMotionPermission();
       if (!granted) {
-        document.getElementById('meta').textContent = 'No sensors — use a known vertical surface, then SAVE';
+        document.getElementById('meta').textContent = 'Orientation sensor unavailable or permission denied. Measurements are unavailable.';
       } else if (!state.orientationBound) {
         window.addEventListener('deviceorientation', onOrientation, true);
         state.orientationBound = true;
@@ -475,15 +477,22 @@
       } else if (savedCalibration) {
         document.getElementById('meta').textContent = 'Using saved vertical from ' + formatAgeText_(savedCalibration.savedAt) + ' · re-calibrate if needed';
       }
+      if (granted) setTimeout(function() {
+        if (state.rawBeta === null && document.getElementById('inclinometerModal').style.display === 'block') {
+          document.getElementById('meta').textContent = 'No orientation measurements received. Check motion permission and device support. Camera: ' +
+            (state.stream ? 'active.' : 'unavailable; check camera permission.');
+        }
+      }, 4000);
 
       try {
         await startCamera();
         if (!granted) {
-          document.getElementById('meta').textContent = 'Camera active — no sensors. Manual vertical reference required';
+          document.getElementById('meta').textContent = 'Camera active, but orientation sensor unavailable or permission denied. Measurements are unavailable.';
         }
         // If motion granted, onOrientation will update meta text as it calibrates
       } catch (err) {
-        document.getElementById('meta').textContent = cameraErrorText_(err);
+        document.getElementById('meta').textContent = cameraErrorText_(err) +
+          (!granted ? ' Orientation sensor unavailable or permission denied.' : '');
       }
     }
 
@@ -571,7 +580,12 @@
     }
 
     function useAngle() {
-      const value = state.currentAngle.toFixed(1);
+      if (state.rawBeta === null) {
+        document.getElementById('meta').textContent = 'No orientation measurements received. Check motion permission and device support.';
+        return;
+      }
+      const value = (state.resultUnit === 'percent'
+        ? Math.tan(state.currentAngle * Math.PI / 180) * 100 : state.currentAngle).toFixed(1);
 
       try {
         localStorage.setItem(state.storageKey, JSON.stringify({

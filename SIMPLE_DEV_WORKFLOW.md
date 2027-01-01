@@ -72,8 +72,8 @@ npm run release:deploy:legacy
 
 ### Reference-data review build
 
-The prepared reference-data builds are `flightdeck-2026.12.31.7`,
-`flightdeck-shell-v27` and `offline-api-2026.12.31.7`. A verified package can
+The prepared reference-data builds are `flightdeck-2027.01.01.1`,
+`flightdeck-shell-v28` and `offline-api-2027.01.01.1`. A verified package can
 contain no scheduled missions; reference completeness and mission-specific
 checks remain separate. The export reads aircraft and crew references without
 filtering them by scheduled missions. It includes aircraft records, stations,
@@ -228,6 +228,41 @@ When no ICAO is supplied for a water runway, the existing `W-` name convention
 is also used as its internal airport lookup code. A code collision with a
 different recorded location is rejected for review. Runway designators are
 explicit; no reciprocal direction is inferred by this tool.
+
+### Offline inclinometer and manuals
+
+The PWA includes the standalone inclinometer in its application shell; it does
+not require a mission, Google sign-in, or a previous online opening. Camera and
+motion access still require device support, HTTPS, permission and a user tap.
+Runway slopes are returned as percentages; angle fields receive degrees. Test
+actual camera, motion permission, calibration and readings on the target iPad.
+
+Manuals use the existing Google authorization and the authenticated
+`getOfflineManualsMetadata` read, independently of mission packages and both
+write queues. The metadata is read from the bound spreadsheet without changing
+its schema. Files are fetched directly from Drive with the signed-in user's
+existing access; files are not made public. Google Docs, Sheets and Slides are
+exported as PDFs. Other Google-native formats and active HTML/SVG are rejected.
+Metadata, binary file size, file version, content type, PDF markers and
+available Drive SHA-256 checksums are checked before an IndexedDB transaction
+replaces a previous download. A local SHA-256 is rechecked before opening a PDF
+or saving another file type; non-PDF binaries require a Drive SHA-256 checksum.
+Failed refreshes leave previous files intact; changed sheet metadata or the
+latest observed Drive version marks them outdated. Refresh to discover changes or revoked
+Drive access; access cannot be revalidated while offline.
+
+The cache is partitioned by authenticated account/spreadsheet binding. After an
+offline restart it uses the last authenticated account on the device, as
+approved for this workflow; anyone with access to that browser profile can
+read those cached PDFs. Protect the device and browser profile accordingly.
+Browser storage is not a backup and can be evicted, especially on iPad Safari;
+the PWA requests persistent storage and warns if it cannot be confirmed.
+Application updates do not clear this separate IndexedDB database.
+
+`build_offline.py` is a legacy generator, not the current authenticated PWA
+build. It is restricted to its own backend directory and rejects redirected
+output or an existing PWA/Git worktree; never publish its output over the PWA
+review repository.
 
 ### Retired offline flight creation API
 

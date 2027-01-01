@@ -7343,13 +7343,14 @@ function _aircraftDocsHeaders_() {
   ];
 }
 
-function _ensureAircraftDocsSheet_() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+function _ensureAircraftDocsSheet_(spreadsheet, readOnly) {
+  var ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet();
   var sheetName = APP_SHEETS.AIRCRAFT_DOCS || 'DB_Aircraft_Docs';
   var sh = ss.getSheetByName(sheetName);
   var required = _aircraftDocsHeaders_();
 
   if (!sh) {
+    if (readOnly) throw new Error('Aircraft documents database is unavailable.');
     sh = ss.insertSheet(sheetName);
     sh.getRange(1, 1, 1, required.length).setValues([required]);
   }
@@ -7361,6 +7362,7 @@ function _ensureAircraftDocsSheet_() {
 
   required.forEach(function(name) {
     if (existing.indexOf(name) < 0) {
+      if (readOnly) throw new Error('Aircraft documents database is missing column ' + name + '.');
       existing.push(name);
       sh.getRange(1, existing.length).setValue(name);
     }
@@ -7439,8 +7441,8 @@ function _aircraftDocsFolderUrlForTail_(tail) {
   return '';
 }
 
-function _aircraftDocsListAircraftRegs_() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+function _aircraftDocsListAircraftRegs_(spreadsheet) {
+  var ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet();
   var sh = ss.getSheetByName(APP_SHEETS.AIRCRAFT);
   if (!sh) return [];
   var data = sh.getDataRange().getValues();

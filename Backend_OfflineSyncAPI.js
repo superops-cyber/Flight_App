@@ -3,9 +3,9 @@ function _toolSyncEnabled_() {
 }
 
 function pwaOfflineSyncAPI(action, args) {
-  const reads = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'exportOfflineMissionPackage', 'reconcileFlightSyncOperation', 'recoverLegacyBriefingReceipt', 'reconcileFlightSyncEffects', 'deliverFlightNotification', 'resolveFlightNotification'];
+  const reads = ['flightSyncReady', 'getFlightSyncBaseline', 'getFlightSyncReview', 'exportOfflineMissionPackage', 'reconcileFlightSyncOperation', 'recoverLegacyBriefingReceipt', 'reconcileFlightSyncEffects', 'deliverFlightNotification', 'resolveFlightNotification', 'getOfflineManualsMetadata'];
   if (!reads.includes(action) && !['applyFlightSyncOperation', 'createOfflineFlight', 'submitCompletedOfflineFlight', 'applyToolSyncOperation', 'reconcileToolSyncOperation'].includes(action)) throw new Error('Unsupported offline synchronization action.');
-  const expected = ['flightSyncReady', 'getFlightSyncReview'].includes(action) ? 0 : 1;
+  const expected = ['flightSyncReady', 'getFlightSyncReview', 'getOfflineManualsMetadata'].includes(action) ? 0 : 1;
   if (!Array.isArray(args) || args.length !== expected) throw new Error('Invalid synchronization argument count.');
   const { ss, actor } = ['applyFlightSyncOperation', 'createOfflineFlight', 'submitCompletedOfflineFlight', 'deliverFlightNotification', 'resolveFlightNotification'].includes(action)
     ? _offlineSyncContext_() : _offlineSyncStaffContext_();
@@ -25,8 +25,13 @@ function pwaOfflineSyncAPI(action, args) {
     if (writesEnabled) _offlineSyncLedger_(ss);
     return { authenticated: true, protocol: 1, actorKey, writesEnabled,
       notificationsEnabled: writesEnabled && _offlineNotificationSettings_().enabled,
-      capabilities: { completedOfflineFlight: 1, toolSync: 1 }, toolSyncWritesEnabled: _toolSyncEnabled_(),
-      backendVersion: 'offline-api-2026.12.31.7' };
+      capabilities: { completedOfflineFlight: 1, toolSync: 1, offlineManuals: 1 }, toolSyncWritesEnabled: _toolSyncEnabled_(),
+      backendVersion: 'offline-api-2027.01.01.1' };
+  }
+  if (action === 'getOfflineManualsMetadata') {
+    const result = getAircraftDocsForTools('', { ss });
+    if (!result.success) throw new Error(result.error || 'Aircraft documents could not be read.');
+    return { ...result, actorKey };
   }
   if (action === 'getFlightSyncBaseline') {
     return { ..._offlineSyncBaseline_(ss, actor, args[0]), actorKey };

@@ -37,7 +37,14 @@ def compile_gas_includes_str(content):
     return include_regex.sub(replace_include, content)
 
 def build():
-    build_dir = 'offline_build'
+    source_dir = os.path.realpath(os.path.dirname(__file__))
+    if os.path.realpath(os.getcwd()) != source_dir:
+        raise RuntimeError('Run the legacy offline build from its backend source directory.')
+    build_dir = os.path.join(source_dir, 'offline_build')
+    if os.path.realpath(build_dir) != build_dir:
+        raise RuntimeError('Refusing to build into a linked or redirected offline_build directory.')
+    if os.path.exists(os.path.join(build_dir, '.git')) or os.path.exists(os.path.join(build_dir, 'flight-oauth-transport.js')):
+        raise RuntimeError('Refusing to overwrite an existing PWA or Git worktree.')
     os.makedirs(build_dir, exist_ok=True)
     
     print("Compiling PilotApp.html...")
