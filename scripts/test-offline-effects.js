@@ -176,6 +176,133 @@ function fixture() {
     online: fn => { activeAllowed = true; try { return fn(); } finally { activeAllowed = false; } } };
 }
 
+test('offline creation atomically appends a bound, idempotent solo or training mission', () => {
+  for (const empty of [true, false]) for (const training of [true, false]) {
+    const s = fixture();
+    if (empty) s.table('DB_Dispatch').splice(1);
+    s.table('DB_Aircraft')[0].push('AIRCRAFT_TYPE', 'ANNUAL DUE_(CVA)');
+    s.table('DB_Aircraft')[1].push('C206', '2027-06-01');
+    s.add('DB_Pilot_Authorizations', [['PILOT_NAME', 'AIRCRAFT_TYPE', 'ROLE', 'STATUS', 'EXPIRY_DATE'],
+      ['Test Pilot', 'C206', 'Operational', 'ACTIVE', '2027-01-01']]);
+    const id = 'OFL261220-' + crypto.randomUUID().replace(/-/g, '') + '-01';
+    const op = { id: 'outbox_' + crypto.randomUUID(), method: 'createOfflineFlight', flightLegId: id,
+      actorKey: s.context._offlineSyncDigest_([s.ss.getId(), s.actor.email]), queuedAt: at,
+      args: [{ acknowledgements: { license: true, duty: true, runwayAuthorization: true },
+        mission: { date: '2026-12-20', acft: 'PT-TEST', pilot: 'Test Pilot',
+          copilot: training ? 'Test Student' : '', type: 'Offline Flight',
+          training: training ? { student: 'Test Student', instructor: 'Test Pilot', trainingCode: 'LESSON1' } : null,
+          legs: [{ flightLegId: id, from: 'SBTEST', to: 'SBEND', time: 1, pax: [] }] } }] };
+    const before = clone(s.table('DB_Dispatch'));
+    s.failNext('before');
+    assert.equal(s.context.pwaOfflineSyncAPI('createOfflineFlight', [op]).status, 'retry');
+    assert.deepEqual(s.table('DB_Dispatch'), before);
+    s.failNext('after');
+    assert.equal(s.context.pwaOfflineSyncAPI('createOfflineFlight', [op]).status, 'retry');
+    assert.equal(s.context.pwaOfflineSyncAPI('reconcileFlightSyncOperation', [op]).status, 'persisted');
+    const receipt = s.context.pwaOfflineSyncAPI('createOfflineFlight', [op]);
+    assert.equal(receipt.status, 'persisted', receipt.error);
+    assert.equal(receipt.duplicate, true);
+    assert.equal(receipt.missionId, id.slice(0, -3));
+    assert.equal(s.table('DB_Dispatch').length, before.length + 1);
+    assert.deepEqual(s.table('DB_Dispatch').slice(0, before.length), before);
+    const row = s.table('DB_Dispatch').at(-1), raw = JSON.parse(row[s.app.DISPATCH_COL.RAW_DATA]);
+    assert.equal(row[s.app.DISPATCH_COL.STATUS], 'DRAFT_OFFLINE');
+    assert.equal(raw.missionCreationId, receipt.missionCreationId);
+    assert.equal(raw.cvaPolicy.cvaExpiryDate, '2027-06-01');
+    assert.equal(row[s.app.DISPATCH_COL.COPILOT], training ? 'Test Student' : '');
+    const restored = s.context._getMissionByIdFromSpreadsheet_(s.ss, receipt.missionId);
+    assert.equal(restored.id, receipt.missionId);
+    assert.equal(restored.legs[0].flightLegId, id);
+    assert.equal(restored.missionCreationId, receipt.missionCreationId);
+    if (training) assert.equal(restored.meta.training.student, 'Test Student');
+    assert.throws(() => s.context._offlineSyncBaseline_(s.ss, s.actor, id), /not approved/);
+    const altered = clone(op); altered.args[0].mission.notes = 'different';
+    const saved = s.snapshot();
+    assert.equal(s.context.pwaOfflineSyncAPI('createOfflineFlight', [altered]).status, 'conflict');
+    const otherOp = clone(op); otherOp.id = 'outbox_' + crypto.randomUUID();
+    assert.equal(s.context.pwaOfflineSyncAPI('createOfflineFlight', [otherOp]).status, 'conflict');
+    assert.deepEqual(s.snapshot(), saved);
+    const second = clone(op);
+    second.id = 'outbox_' + crypto.randomUUID();
+    second.flightLegId = 'OFL261220-' + crypto.randomUUID().replace(/-/g, '') + '-01';
+    second.args[0].mission.legs[0].flightLegId = second.flightLegId;
+    const result = s.context.pwaOfflineSyncAPI('createOfflineFlight', [second]);
+    assert.equal(result.status, 'persisted', result.error);
+    assert.equal(result.duplicate, false);
+    assert.equal(s.context.pwaOfflineSyncAPI('createOfflineFlight', [second]).duplicate, true);
+    assert.equal(s.table('DB_Dispatch').length, before.length + 2);
+    const third = clone(second);
+    third.id = 'outbox_' + crypto.randomUUID();
+    third.flightLegId = 'OFL261220-' + crypto.randomUUID().replace(/-/g, '') + '-01';
+    third.args[0].mission.legs[0].flightLegId = third.flightLegId;
+    s.table('DB_Aircraft')[1][s.table('DB_Aircraft')[0].indexOf('ANNUAL DUE_(CVA)')] = '2026-01-01';
+    const beforeInvalid = s.snapshot();
+    assert.match(s.context.pwaOfflineSyncAPI('createOfflineFlight', [third]).error, /CVA expiry/);
+    assert.deepEqual(s.snapshot(), beforeInvalid);
+    assert.deepEqual(s.notifications, []);
+  }
+});
+
+test('offline creation rejects missing acknowledgements, bindings and disabled writes', () => {
+  const s = fixture();
+  const id = 'OFL261220-' + crypto.randomUUID().replace(/-/g, '') + '-01';
+  const op = { id: 'outbox_' + crypto.randomUUID(), method: 'createOfflineFlight', flightLegId: id,
+    actorKey: s.context._offlineSyncDigest_([s.ss.getId(), s.actor.email]), queuedAt: at,
+    args: [{ acknowledgements: { license: true, duty: false, runwayAuthorization: true },
+      mission: { date: '2026-12-20', acft: 'PT-TEST', pilot: 'Test Pilot', type: 'Offline Flight',
+        legs: [{ flightLegId: id, from: 'SBTEST', to: 'SBEND', time: 1 }] } }] };
+  const before = s.snapshot();
+  assert.equal(s.context.pwaOfflineSyncAPI('createOfflineFlight', [op]).status, 'rejected');
+  op.actorKey = 'wrong-account';
+  assert.equal(s.context.pwaOfflineSyncAPI('createOfflineFlight', [op]).status, 'conflict');
+  s.properties.ENABLE_OFFLINE_FLIGHT_SYNC = '0';
+  assert.throws(() => s.context.pwaOfflineSyncAPI('createOfflineFlight', [op]), /disabled/);
+  assert.deepEqual(s.snapshot(), before);
+});
+
+test('offline creation refuses unauthorized pilot or unassigned authenticated account', () => {
+  const s = fixture();
+  s.table('DB_Aircraft')[0].push('AIRCRAFT_TYPE');
+  s.table('DB_Aircraft')[1].push('C206');
+  s.add('DB_Pilot_Authorizations', [['PILOT_NAME', 'AIRCRAFT_TYPE', 'ROLE', 'STATUS'],
+    ['Test Pilot', 'C206', 'Operational', 'REVOKED']]);
+  const id = 'OFL261220-' + crypto.randomUUID().replace(/-/g, '') + '-01';
+  const op = { id: 'outbox_' + crypto.randomUUID(), method: 'createOfflineFlight', flightLegId: id,
+    actorKey: s.context._offlineSyncDigest_([s.ss.getId(), s.actor.email]), queuedAt: at,
+    args: [{ acknowledgements: { license: true, duty: true, runwayAuthorization: true },
+      mission: { date: '2026-12-20', acft: 'PT-TEST', pilot: 'Test Pilot', type: 'Offline Flight',
+        legs: [{ flightLegId: id, from: 'SBTEST', to: 'SBEND', time: 1 }] } }] };
+  const before = s.snapshot();
+  assert.match(s.context.pwaOfflineSyncAPI('createOfflineFlight', [op]).error, /not authorized/);
+  s.table('DB_Pilot_Authorizations')[1][3] = 'ACTIVE';
+  const other = { email: 'other@example.test', staffName: 'Someone Else' };
+  op.actorKey = s.context._offlineSyncDigest_([s.ss.getId(), other.email]);
+  assert.match(s.context._offlineSyncCreateFlight_(s.ss, other, op).error, /authenticated account/);
+  s.context.Session.getActiveUser = () => ({ getEmail: () => other.email });
+  assert.throws(() => s.context.pwaOfflineSyncAPI('createOfflineFlight', [op]), /authenticated active staff/);
+  assert.deepEqual(s.table('DB_Dispatch'), before.DB_Dispatch.rows);
+  assert.deepEqual(s.table('OFFLINE_SYNC_REVIEW'), before.OFFLINE_SYNC_REVIEW.rows);
+});
+
+test('offline creation refuses IDs already used by Dispatch or flight history', () => {
+  for (const source of ['DB_Dispatch', 'LOG_Flights']) for (const lower of [false, true]) {
+    const s = fixture();
+    const id = 'OFL261220-12345-01', mission = 'OFL261220-12345';
+    const row = new Array(s.table(source)[0].length).fill('');
+    row[0] = lower ? id.toLowerCase() : id;
+    if (source === 'DB_Dispatch') row[1] = lower ? mission.toLowerCase() : mission;
+    s.table(source).push(row);
+    const op = { id: 'outbox_' + crypto.randomUUID(), method: 'createOfflineFlight', flightLegId: id,
+      actorKey: s.context._offlineSyncDigest_([s.ss.getId(), s.actor.email]), queuedAt: at,
+      args: [{ acknowledgements: { license: true, duty: true, runwayAuthorization: true },
+        mission: { date: '2026-12-20', acft: 'PT-TEST', pilot: 'Test Pilot', type: 'Offline Flight',
+          legs: [{ flightLegId: id, from: 'SBTEST', to: 'SBEND', time: 1 }] } }] };
+    const before = s.snapshot();
+    assert.equal(s.context.pwaOfflineSyncAPI('createOfflineFlight', [op]).status, 'conflict');
+    assert.deepEqual(s.snapshot(), before);
+  }
+});
+
 test('complete online and offline debrief use shared database effects, preserve dates, and exclude offline notifications', () => {
   const offline = fixture(), online = fixture();
   for (const s of [offline, online]) s.activate();

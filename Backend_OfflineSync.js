@@ -186,6 +186,9 @@ function _offlineSyncReconcile_(ss, actor, op) {
   try {
     const rows = _offlineSyncLedger_(ss).rows.filter(row => row[0] === op.id);
     if (!rows.length) return { status: 'not-found', error: 'No committed receipt found; operation remains queued.' };
+    if (op.method === 'createOfflineFlight') {
+      return _offlineSyncCreationReceipt_(ss, actor, op, rows);
+    }
     let leg;
     const standaloneFuel = op.method === 'logFuelChange' && !op.flightLegId && !op.args[4];
     try { if (!standaloneFuel) leg = _offlineSyncLeg_(ss, actor, op.flightLegId); }
@@ -351,6 +354,130 @@ function _offlineSyncRevision_(actor, leg) {
 function _offlineSyncBaseline_(ss, actor, id) {
   const leg = _offlineSyncLeg_(ss, actor, id);
   return { flightLegId: id, missionCreationId: leg.missionCreationId, revision: _offlineSyncRevision_(actor, leg) };
+}
+
+function _offlineSyncCreationReceipt_(ss, actor, op, receipts) {
+  const missionId = missionIdFromFlightLeg_(op.flightLegId);
+  const dispatch = _offlinePackageTable_(ss, APP_SHEETS.DISPATCH, ['FLIGHT_ID', 'MISSION_ID', 'RAW_DATA']);
+  const matches = dispatch.rows.filter(row => String(row[DISPATCH_COL.MISSION_ID] || '').trim() === missionId);
+  if (receipts.length !== 1 || !_offlineSyncReceiptMatches_(receipts[0], op, actor) ||
+      matches.length !== 1 || String(matches[0][DISPATCH_COL.FLIGHT_ID]) !== op.flightLegId) {
+    return { status: 'conflict', error: 'Creation receipt or mission identity does not match.' };
+  }
+  let raw;
+  try { raw = JSON.parse(String(matches[0][DISPATCH_COL.RAW_DATA] || '{}')); }
+  catch (error) { return { status: 'conflict', error: 'Created mission identity is unreadable.' }; }
+  if (!raw.missionCreationId || raw.missionCreationId !== receipts[0][9]) {
+    return { status: 'conflict', error: 'Created mission has been replaced or altered.' };
+  }
+  return { status: 'persisted', operationId: op.id, missionId, flightLegId: op.flightLegId,
+    missionCreationId: raw.missionCreationId, revision: receipts[0][4], duplicate: true };
+}
+
+function _offlineSyncCreateFlight_(ss, actor, op) {
+  const reject = (status, error) => ({ status, error });
+  if (!op || !/^[a-zA-Z0-9_-]{16,100}$/.test(op.id || '') || op.method !== 'createOfflineFlight' ||
+      !Array.isArray(op.args) || op.args.length !== 1 || !Number.isFinite(new Date(op.queuedAt).getTime()) ||
+      op.missionCreationId || op.actorKey !== _offlineSyncDigest_([ss.getId(), actor.email])) {
+    return reject('rejected', 'Invalid creation operation or account binding.');
+  }
+  const request = op.args[0], data = request?.mission, acknowledgements = request?.acknowledgements;
+  const id = String(op.flightLegId || '');
+  const match = id.match(/^(OFL\d{6}-(?:[a-f0-9]{32}|\d{5}))-(01)$/);
+  if (!match || !data || !Array.isArray(data.legs) || data.legs.length !== 1 ||
+      data.legs[0]?.flightLegId !== id || String(data.type || '') !== 'Offline Flight' ||
+      !acknowledgements || acknowledgements.license !== true ||
+      acknowledgements.duty !== true || acknowledgements.runwayAuthorization !== true) {
+    return reject('rejected', 'Invalid offline flight identity, mission, or required acknowledgements.');
+  }
+  const missionId = match[1];
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) return reject('retry', 'Another update is in progress.');
+  try {
+    const ledger = _offlineSyncLedger_(ss);
+    const receipts = ledger.rows.filter(row => row[0] === op.id);
+    const columns = ['FLIGHT_ID', 'MISSION_ID', 'DATE', 'AIRCRAFT', 'PILOT', 'COPILOT',
+      'ROUTE', 'FLIGHT_TIME', 'TYPE', 'RAW_DATA', 'NOTES', 'STATUS'];
+    const dispatch = _offlinePackageTable_(ss, APP_SHEETS.DISPATCH, columns);
+    columns.forEach(key => {
+      if (dispatch.headers[DISPATCH_COL[key]] !== key) throw new Error('Unexpected Dispatch column for ' + key);
+    });
+    const matching = dispatch.rows.filter(row => String(row[DISPATCH_COL.MISSION_ID] || '').trim().toUpperCase() === missionId.toUpperCase());
+    if (receipts.length) {
+      return _offlineSyncCreationReceipt_(ss, actor, op, receipts);
+    }
+    const flightLog = ss.getSheetByName(APP_SHEETS.LOG_FLIGHTS);
+    if (!flightLog || String(flightLog.getDataRange().getValues()[0]?.[LOG_FLIGHT_COL.FLIGHT_ID] || '').trim().toUpperCase() !== 'FLIGHT_ID') {
+      return reject('rejected', 'Missing or invalid flight-log identity column.');
+    }
+    if (matching.length || dispatch.rows.some(row => String(row[DISPATCH_COL.FLIGHT_ID] || '').trim().toUpperCase() === id.toUpperCase()) ||
+        [..._missionIdsInUse_(ss)].some(existing => existing.toUpperCase() === missionId.toUpperCase())) {
+      return reject('conflict', 'Offline flight identity is already in use.');
+    }
+    try {
+      validateMissionPayload_(data);
+      const date = String(data.date || '');
+      const parsedDate = new Date(date + 'T00:00:00Z');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(parsedDate.getTime()) ||
+          parsedDate.toISOString().slice(0, 10) !== date ||
+          String(data.date).replace(/-/g, '').slice(2) !== missionId.slice(3, 9)) {
+        throw new Error('Offline flight date does not match its identity.');
+      }
+      const crew = _flightCrewResolve_(ss, { pilot: data.pilot, copilot: data.copilot || '' }, data.pilot);
+      if (crew.members.some(member => !member.registered || !(member.plannedWeight > 0)) ||
+          !crew.members.some(member => [actor.staffName, actor.email].some(name => _flightCrewSame_(member.name, name) ||
+            _flightCrewSame_(member.email, name)))) throw new Error('Assigned registered crew and the authenticated account must match.');
+      const type = _supervisorAircraftTypeFromRegistration_(data.acft, ss);
+      if (!type) throw new Error('Aircraft type is unavailable.');
+      const authSheet = ss.getSheetByName(APP_SHEETS.PILOT_AUTHORIZATIONS || 'DB_Pilot_Authorizations');
+      if (!authSheet) throw new Error('Pilot aircraft authorizations are unavailable.');
+      const rows = authSheet.getDataRange().getValues(), headers = rows[0] || [];
+      const authorized = rows.slice(1).some((row, i) => {
+        const record = _pilotAuthorizationRecordFromRow_(headers, row, i + 2);
+        return _pilotAuthMatchesPerson_(record, '', crew.pic.toUpperCase()) &&
+          _toolsCanonicalAircraftType_(record.aircraftType).toUpperCase() === _toolsCanonicalAircraftType_(type).toUpperCase() &&
+          ['OPERATIONAL', 'INSTRUCTOR'].includes(String(record.role || '').trim().toUpperCase()) &&
+          record.isActive && (!record.expiryDate || record.expiryDate >= data.date);
+      });
+      if (!authorized) throw new Error('Pilot is not authorized for this aircraft.');
+      const cvaPolicy = _enforceMissionCvaSchedulingPolicy_(ss,
+        { acft: data.acft, date: data.date, pilot: crew.pic, copilot: crew.copilot }, missionId, data);
+      const leg = { ...data.legs[0], crew };
+      const from = String(leg.from || '').trim().toUpperCase(), to = String(leg.to || '').trim().toUpperCase();
+      const route = Array.isArray(leg.waypoints) && leg.waypoints.length ? leg.waypoints
+        : String(leg.route || '').replace(/[→>]/g, ',').split(/[\n\r,;\/|]+/);
+      let tokens = route.map(value => String(value || '').trim().toUpperCase()).filter(Boolean);
+      if (!tokens.length || tokens[0] !== from) tokens.unshift(from);
+      if (tokens[tokens.length - 1] !== to) tokens.push(to);
+      tokens = tokens.filter((value, index) => !index || value !== tokens[index - 1]);
+      const creationId = Utilities.getUuid();
+      const normalizedLeg = { ...leg, from, to, route: tokens.join(','), waypoints: tokens,
+        pax: (Array.isArray(leg.pax) ? leg.pax : []).filter(person =>
+          !crew.members.some(member => _flightCrewSame_(member.name, person.name))) };
+      const raw = { missionCreationId: creationId, offlineCreationOperationId: op.id,
+        offlineAcknowledgements: acknowledgements, legs: [{ ...normalizedLeg, missionTime: data.time || '08:00',
+          meta: { time: data.time || '08:00', type: data.type, training: data.training || null, cvaPolicy } }],
+        time: data.time || '08:00', type: data.type, training: data.training || null, cvaPolicy,
+        missionMeta: { cvaPolicy } };
+      const sync = _offlineSyncStage_(ss, null, new Date(op.queuedAt));
+      const sheet = sync.ss.getSheetByName(APP_SHEETS.DISPATCH);
+      if (!sheet) throw new Error('Missing DB_Dispatch.');
+      sheet.appendRow([id, missionId, data.date, data.acft, crew.pic, crew.copilot, tokens.join(','),
+        leg.time, data.type, JSON.stringify(raw), String(data.notes || ''), 'DRAFT_OFFLINE']);
+      const revision = 'creation:' + _offlineSyncRequestDigest_(op);
+      const values = [op.id, id, actor.email, _offlineSyncRequestDigest_(op), revision,
+        new Date().toISOString(), op.method, '', '', creationId];
+      _offlineSyncAddMetadata_(sync.requests, op.id);
+      sync.requests.push({ appendCells: { sheetId: ledger.sheet.getSheetId(),
+        rows: [{ values: values.map(value => _offlineSyncCell_(value)) }], fields: 'userEnteredValue' } });
+      try { Sheets.Spreadsheets.batchUpdate({ requests: sync.requests }, ss.getId()); }
+      catch (error) { return reject('retry', 'Creation was not confirmed. Retry the identical operation.'); }
+      try { invalidateScheduledMissionsCache_(); }
+      catch (error) { console.warn('Flight created; Dispatch cache invalidation failed:', error.message); }
+      return { status: 'persisted', operationId: op.id, missionId, flightLegId: id,
+        missionCreationId: creationId, revision, duplicate: false };
+    } catch (error) { return reject('rejected', error.message); }
+  } finally { lock.releaseLock(); }
 }
 
 function _offlineSyncLedger_(ss) {
