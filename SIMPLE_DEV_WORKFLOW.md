@@ -249,7 +249,86 @@ registration operation ID in its local draft. Pending, verified, and
 conflicted registrations are distinguished locally; none implies operational
 approval. Local registration and its survey draft are separate writes, so
 after a storage failure select the preserved registration again before
-continuing. Survey submission does not yet verify the registration receipt.
+continuing.
+
+#### Runway survey synchronization API
+
+The backend advertises `capabilities.toolRunwaySurvey: 1` from
+`flightSyncReady`. This is a backend contract only: the current reviewed PWA
+does not yet enqueue survey submissions through this API. With
+`ENABLE_OFFLINE_TOOL_SYNC=1`, call `pwaOfflineSyncAPI` with action
+`applyToolSyncOperation` and a one-element arguments array containing a
+`submitRunwaySurvey` operation. The actor key comes from the authenticated
+`flightSyncReady` response, not from a different account or spreadsheet. The
+staff name and email in the staging row are resolved from that account; a
+missing or ambiguous staff identity is rejected. No mission or Dispatch
+record is required.
+
+Example (placeholders must be replaced with actual values; `registrationOperation`
+is omitted here because the example is an existing unmarked reference):
+
+```json
+{
+  "action": "applyToolSyncOperation",
+  "args": [{
+    "id": "tool_survey_example_0001",
+    "method": "submitRunwaySurvey",
+    "args": [{
+      "icao": "SBXX",
+      "rwyIdent": "09",
+      "features": [],
+      "survey": {
+        "mode": "WATER_STRAIGHT",
+        "perimeterTrace": [{"lat": -3.1, "lon": -60.1, "ts": 1798804800000}]
+      },
+      "official": {},
+      "captureSummary": {},
+      "deviceInfo": {"submittedAt": "2027-01-01T12:00:00.000Z"}
+    }],
+    "flightLegId": "",
+    "actorKey": "<actorKey from flightSyncReady>",
+    "queuedAt": "2027-01-01T12:00:00.000Z"
+  }]
+}
+```
+
+An accepted operation returns, for example,
+`{"status":"persisted","operationId":"tool_survey_example_0001","revision":"tool:<digest>","duplicate":false,"submissionDisposition":"submitted-for-supervisor-review"}`.
+The disposition describes the submission, not the current review state.
+The row is initially `PENDING`; supervisor review and publication remain
+separate. Neither the survey nor its receipt updates runway performance data.
+Use `reconcileToolSyncOperation` with the identical operation to verify a
+receipt after a lost response. An identical retry is safe and returns
+`duplicate: true`; changing the request under the same ID is a `conflict`.
+Creating a second operation ID creates a separate survey: clients must retain
+and reuse the original operation until its receipt has been verified.
+
+For water runway rows created by synchronized registration, each newly created
+direction records the registration operation ID in `KNOWN_FEATURES`. Supply
+the **entire original** `addWaterRunwayToDatabase` operation as
+`args[0].registrationOperation` in the survey operation. Its committed
+receipt, account, spreadsheet, location and selected direction must match.
+The registration must complete before the survey. A missing row, operation or
+receipt returns `waiting-for-registration`; a mismatched or unverifiable
+dependency returns `conflict`. A registration made by another account cannot
+be used as a dependency for this account. Existing unmarked runway rows do
+not require a registration receipt. This provenance rule applies to newly
+created rows; historical test rows are not migrated and cannot be distinguished
+reliably by their receipt alone. Do not remove the provenance marker from
+registered rows. Ambiguous or malformed reference records require review.
+
+The configured spreadsheet must have `DB_Airports` with ICAO, runway,
+infrastructure and `KNOWN_FEATURES` columns, a provisioned
+`RUNWAY_WALKTHROUGH_LOG` with all existing survey columns, and the
+`OFFLINE_SYNC_REVIEW` ledger. The survey row and receipt are appended in one
+Sheets batch. The complete payload is retained as `_originalSubmission` in
+`SURVEY_JSON`, including original capture timestamps; oversized spreadsheet
+cells are rejected. A populated photo-related field is rejected, not stripped:
+retain those drafts until photo synchronization is implemented. `retry` means
+the batch outcome is uncertain; preserve the operation and reconcile or retry
+identically. `rejected` indicates invalid input, disabled writes, unavailable
+schema, unsupported photos, or an unresolvable staff identity. `not-found`
+from reconciliation means there is no committed receipt.
 
 ### Offline inclinometer and manuals
 

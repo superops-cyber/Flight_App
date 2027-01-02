@@ -1454,6 +1454,9 @@ function addWaterRunwayToDatabase(data, context) {
     if (idxInfrastructure < 0) {
       return { success: false, error: 'DB_Airports must include INFRASTRUCTURE (or INFRASTRUCTURE_TYPE) column for water runways' };
     }
+    if (context.operationId && idxKnown < 0) {
+      return { success: false, error: 'DB_Airports must include KNOWN_FEATURES for synchronized water runway registrations' };
+    }
 
     var existingByIdent = {};
     for (var r = 1; r < values.length; r++) {
@@ -1515,7 +1518,8 @@ function addWaterRunwayToDatabase(data, context) {
           runwayWidthM: isFinite(runwayWidthM) ? runwayWidthM : '',
           midpoint: { lat: midpointLat, lon: midpointLon },
           createdAt: nowIso,
-          source: 'water_runway_tool'
+          source: 'water_runway_tool',
+          ...(context.operationId ? { registrationOperationId: context.operationId } : {})
         });
       }
       sheet.appendRow(newRow);
@@ -5114,9 +5118,9 @@ function uploadRunwaySurveyPhoto(payload) {
   }
 }
 
-function submitRunwaySurvey(payload) {
+function submitRunwaySurvey(payload, context) {
   try {
-    const schema = _ensureRunwayWalkthroughLogSchema_();
+    const schema = _ensureRunwayWalkthroughLogSchema_(context && context.ss);
     const logSheet = schema.sheet;
     const idx = schema.idx;
 
@@ -5124,24 +5128,29 @@ function submitRunwaySurvey(payload) {
     const rwyIdent = String(payload && payload.rwyIdent || '').trim().toUpperCase();
     if (!icao || !rwyIdent) return { success: false, error: 'ICAO and runway identifier required' };
 
-    const stagingId = 'SURV_' + new Date().getTime() + '_' + icao + '_' + rwyIdent.replace(/\s+/g, '');
+    const stagingId = 'SURV_' + (context && context.operationId || new Date().getTime()) + '_' + icao + '_' + rwyIdent.replace(/\s+/g, '');
     const nowIso = new Date().toISOString();
 
     const row = new Array(schema.headers.length).fill('');
     row[idx.STAGING_ID] = stagingId;
     row[idx.ICAO] = icao;
     row[idx.RWY_IDENT] = rwyIdent;
-    row[idx.PILOT_NAME] = String(payload && payload.pilotName || '').trim() || 'Unknown Pilot';
-    row[idx.PILOT_EMAIL] = String(payload && payload.pilotEmail || '').trim();
+    row[idx.PILOT_NAME] = context ? context.actor.staffName : String(payload && payload.pilotName || '').trim() || 'Unknown Pilot';
+    row[idx.PILOT_EMAIL] = context ? context.actor.email : String(payload && payload.pilotEmail || '').trim();
     row[idx.WALK_DATE] = nowIso;
     row[idx.NOTES] = String(payload && payload.notes || '').trim();
     row[idx.FEATURES_JSON] = JSON.stringify(Array.isArray(payload && payload.features) ? payload.features : []);
     row[idx.STATUS] = 'PENDING';
     row[idx.ENTRY_KIND] = 'GPS_SURVEY';
-    row[idx.SURVEY_JSON] = JSON.stringify(payload && payload.survey ? payload.survey : {});
+    row[idx.SURVEY_JSON] = JSON.stringify(context
+      ? Object.assign({}, payload.survey || {}, { _originalSubmission: payload })
+      : (payload && payload.survey ? payload.survey : {}));
     row[idx.OFFICIAL_JSON] = JSON.stringify(payload && payload.official ? payload.official : {});
     row[idx.CAPTURE_SUMMARY_JSON] = JSON.stringify(payload && payload.captureSummary ? payload.captureSummary : {});
     row[idx.DEVICE_INFO_JSON] = JSON.stringify(payload && payload.deviceInfo ? payload.deviceInfo : {});
+    if (context && row.some(value => typeof value === 'string' && value.length > 49000)) {
+      return { success: false, error: 'Survey data exceeds the spreadsheet cell size limit.' };
+    }
 
     logSheet.appendRow(row);
     return { success: true, stagingId: stagingId, message: 'Runway survey submitted for supervisor review' };
