@@ -338,6 +338,55 @@ identically. `rejected` indicates invalid input, disabled writes, unavailable
 schema, unsupported photos, or an unresolvable staff identity. `not-found`
 from reconciliation means there is no committed receipt.
 
+### Internal survey photo Drive primitive
+
+`Backend_SurveyPhotos.js` supplies an internal, unconnected Drive primitive; it
+does not add an endpoint, receipt, authorization policy or automatic upload.
+The future caller must validate the photo and association, authenticate the
+account, resolve and authorize the destination folder, and durably reserve the
+returned Drive ID **and immutable expected metadata** before attempting create.
+Never allocate another ID for the same operation. Allocation alone is not a
+durable reservation, and this module does not write spreadsheet receipts.
+
+- `_surveyPhotoAllocateDriveId_()` returns `{status:'allocated', fileId}` or
+  `{status:'unavailable', error}` using Drive v3 `files.generateIds`.
+- `_surveyPhotoLookupDriveFile_(expected)` accepts `{fileId, folderId, mimeType,
+  size, sha256}`, where size is a positive integer in bytes and sha256 is
+  lowercase hexadecimal. It returns `verified` with the same metadata and
+  optional `url` only if Drive reports the exact ID, single parent, MIME type,
+  size and SHA-256, and the file is not trashed. Mismatches return `conflict`;
+  a missing Drive checksum returns `retry`; invalid metadata returns `invalid`.
+- `_surveyPhotoCreateDriveFile_(expected, fileName, bytes)` accepts a validated
+  image MIME type, filename and byte array. It checks size and checksum, looks
+  up the reserved ID, then performs a multipart creation with that same ID.
+  An existing matching file returns `verified` without another create. After a
+  successful or uncertain create, the reserved ID must be verified;
+  `retry` means preserve the operation and reconcile the same ID. It never
+  allocates an ID. A deterministic create rejection returns `unavailable`;
+  a mismatched existing file returns `conflict` and must be reviewed.
+
+`not-found` means Drive returned HTTP 404, **not proof of absence**: Drive can
+also hide an inaccessible file with 404. Other service, authorization, network,
+or malformed-response failures return `unavailable`. The caller must not treat a
+404 as permission to allocate a replacement or to declare a prior receipt
+invalid. A retry of create uses only the same reserved ID; Drive rejects
+duplicate creation of that ID. A `verified` result is a verified Drive file,
+not a committed upload receipt or a submitted or approved survey.
+
+The primitive uses `ScriptApp.getOAuthToken()` and `UrlFetchApp` with Drive v3
+REST directly; it does not require the Apps Script advanced Drive service.
+Before a future deployment, verify the linked Google Cloud project has the Drive
+API enabled, the executing identity has access to the destination and file, and
+the actual authorized script scopes include Drive access sufficient for the
+existing folders (normally `https://www.googleapis.com/auth/drive`) and
+`https://www.googleapis.com/auth/script.external_request`. Existing `DriveApp`
+and `UrlFetchApp` usage may already imply these scopes, but the deployed
+project's scopes and consent have not been checked here. Enabling the API,
+granting scopes, consent or changing deployment configuration requires separate
+review and approval; no manifest or permissions were changed. Verify Drive
+checksum availability for the supported binary formats in a separately
+authorized environment. Local tests use mocked services only.
+
 ### Offline inclinometer and manuals
 
 The PWA includes the standalone inclinometer in its application shell; it does
