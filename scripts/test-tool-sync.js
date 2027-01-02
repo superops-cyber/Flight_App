@@ -146,7 +146,7 @@ test('survey staging and receipt are atomic and retry-safe', () => {
     { ...payload, survey: { photoUploads: [{ name: 'photo' }] } }), false).status, 'rejected');
 });
 
-test('water survey requires the original verified registration for newly registered directions', () => {
+test('explicit water survey dependencies require the original verified registration', () => {
   const f = fixture();
   f.tables.DB_Dispatch.splice(1);
   const run = op => f.context._toolSyncOperation_(f.ss, f.actor, op, false);
@@ -160,13 +160,13 @@ test('water survey requires the original verified registration for newly registe
   assert.equal(run(survey).status, 'waiting-for-registration');
   assert.equal(run(registration).status, 'persisted');
   assert.equal(JSON.parse(f.tables.DB_Airports[2][9]).registrationOperationId, registration.id);
-  assert.equal(run(f.operation('submitRunwaySurvey', payload)).status, 'waiting-for-registration');
   assert.equal(run(f.operation('submitRunwaySurvey',
     { ...payload, registrationOperation: { ...registration, id: 'tool_unverified_registration' } })).status, 'conflict');
   assert.equal(run(f.operation('submitRunwaySurvey',
     { ...payload, registrationOperation: { ...registration, args: [{ ...data, waterName: 'Other' }] } })).status, 'conflict');
   assert.equal(run(f.operation('submitRunwaySurvey',
     { ...payload, registrationOperation: { ...registration, actorKey: 'wrong-account' } })).status, 'conflict');
+  assert.equal(run(f.operation('submitRunwaySurvey', { ...payload, registrationOperation: null })).status, 'conflict');
   assert.equal(run(f.operation('submitRunwaySurvey',
     { ...payload, rwyIdent: '27', registrationOperation: registration })).status, 'waiting-for-registration');
   assert.equal(run(f.operation('submitRunwaySurvey',
@@ -191,6 +191,76 @@ test('water survey requires the original verified registration for newly registe
   assert.equal(f.context._toolSyncOperation_(f.ss, { email: 'other@example.test', staffName: 'Other' }, survey, false).status, 'rejected');
   f.ss.getId = () => 'another-spreadsheet';
   assert.equal(run(survey).status, 'rejected');
+});
+
+test('another authorized pilot can survey a verified server runway without the private registration operation', () => {
+  const f = fixture();
+  f.tables.DB_Dispatch.splice(1);
+  const pilotB = { email: 'pilot-b@example.test', staffName: 'Pilot B' };
+  const runA = op => f.context._toolSyncOperation_(f.ss, f.actor, op, false);
+  const opB = payload => ({ ...f.operation('submitRunwaySurvey', payload),
+    actorKey: f.context._offlineSyncDigest_([f.ss.getId(), pilotB.email]) });
+  const runB = op => f.context._toolSyncOperation_(f.ss, pilotB, op, false);
+  const registration = f.operation('addWaterRunwayToDatabase', {
+    waterName: 'Shared Lake', elevationFt: 2, midpointLat: -3, midpointLon: -61, runwayDesignators: '09,18L'
+  });
+  const payload = { icao: 'W-SHARED-LAKE', rwyIdent: '18L', survey: { mode: 'WATER_STRAIGHT', photos: [] } };
+  assert.equal(runB(opB(payload)).status, 'waiting-for-registration');
+  f.failBefore();
+  assert.equal(runA(registration).status, 'retry');
+  assert.equal(runB(opB({ ...payload, committed: true })).status, 'waiting-for-registration');
+  assert.equal(runA(registration).status, 'persisted');
+  const airports = structuredClone(f.tables.DB_Airports);
+  assert.equal(runB(opB({ ...payload, registrationOperation: registration })).status, 'conflict');
+  assert.equal(runB(opB({ ...payload, registrationOperation: { ...registration,
+    actorKey: f.context._offlineSyncDigest_([f.ss.getId(), pilotB.email]) } })).status, 'conflict');
+  const survey = opB(payload);
+  f.lose();
+  assert.equal(runB(survey).status, 'retry');
+  assert.equal(runB(survey).duplicate, true);
+  assert.equal(f.tables.RUNWAY_WALKTHROUGH_LOG.length, 2);
+  const row = f.tables.RUNWAY_WALKTHROUGH_LOG[1];
+  assert.equal(row[3], pilotB.staffName);
+  assert.equal(row[4], pilotB.email);
+  assert.equal(row[8], 'PENDING');
+  assert.equal(row[11], '');
+  assert.deepEqual(f.tables.DB_Airports, airports);
+  assert.equal(f.tables.DB_Dispatch.length, 1);
+  assert.equal(JSON.parse(airports[2][9]).registrationOperationId, registration.id);
+  assert.equal(runB(opB({ ...payload, rwyIdent: '27' })).status, 'waiting-for-registration');
+});
+
+test('server runway provenance requires a unique valid committed registration receipt', () => {
+  const f = fixture();
+  const registration = f.operation('addWaterRunwayToDatabase', {
+    waterName: 'Verified Lake', elevationFt: 2, midpointLat: -3, midpointLon: -61, runwayDesignators: '09,18'
+  });
+  const run = op => f.context._toolSyncOperation_(f.ss, f.actor, op, false);
+  assert.equal(run(registration).status, 'persisted');
+  const payload = { icao: 'W-VERIFIED-LAKE', rwyIdent: '18', survey: {} };
+  const survey = () => run(f.operation('submitRunwaySurvey', payload));
+  const receipt = structuredClone(f.tables.OFFLINE_SYNC_REVIEW[1]);
+  f.tables.OFFLINE_SYNC_REVIEW.splice(1, 1);
+  assert.equal(survey().status, 'waiting-for-registration');
+  f.tables.OFFLINE_SYNC_REVIEW.push(structuredClone(receipt), structuredClone(receipt));
+  assert.equal(survey().status, 'conflict');
+  f.tables.OFFLINE_SYNC_REVIEW.pop();
+  for (const [index, value] of [[1, 'flight'], [2, ''], [3, 'bad'], [4, 'tool:other'],
+    [5, 'not-a-date'], [6, 'savePassengerToDB']]) {
+    f.tables.OFFLINE_SYNC_REVIEW[1] = structuredClone(receipt);
+    f.tables.OFFLINE_SYNC_REVIEW[1][index] = value;
+    assert.equal(survey().status, 'conflict');
+  }
+  f.tables.OFFLINE_SYNC_REVIEW[1] = structuredClone(receipt);
+  const row = f.tables.DB_Airports.find(item => item[0] === payload.icao && item[1] === payload.rwyIdent);
+  const known = JSON.parse(row[9]);
+  for (const changes of [{ runwayPair: '09' }, { source: 'other' }, { waterRunway: false },
+    { registrationOperationId: 'invalid' }, { registrationOperationId: '' }, { registrationOperationId: null }]) {
+    row[9] = JSON.stringify({ ...known, ...changes });
+    assert.equal(survey().status, 'conflict');
+  }
+  row[9] = JSON.stringify(known);
+  assert.equal(survey().status, 'persisted');
 });
 
 test('survey dependencies reject wrong directions and accept existing authoritative references', () => {

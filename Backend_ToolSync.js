@@ -70,16 +70,43 @@ function _toolSyncOperation_(ss, actor, op, verifyOnly) {
         }
       }
       const registration = payload.registrationOperation;
-      if (known.registrationOperationId && !registration) {
-        return reject('waiting-for-registration', 'The original runway registration operation is required.');
+      const registrationSupplied = Object.prototype.hasOwnProperty.call(payload, 'registrationOperation');
+      const provenancePresent = Object.prototype.hasOwnProperty.call(known, 'registrationOperationId');
+      if (registrationSupplied && (!registration || typeof registration !== 'object' || Array.isArray(registration))) {
+        return reject('conflict', 'Invalid registration dependency.');
       }
-      if (registration) {
+      if (provenancePresent && (typeof known.registrationOperationId !== 'string' ||
+          !/^[a-zA-Z0-9_-]{16,100}$/.test(known.registrationOperationId))) {
+        return reject('conflict', 'The selected runway provenance cannot be verified.');
+      }
+      if (provenancePresent && !registrationSupplied) {
+        const registrationId = known.registrationOperationId;
+        if (known.source !== 'water_runway_tool' || known.waterRunway !== true) {
+          return reject('conflict', 'The selected runway provenance cannot be verified.');
+        }
+        let directions;
+        try { directions = String(known.runwayPair || '').split(/[,/]/).map(_airportRegistrationRunway_); }
+        catch (error) { return reject('conflict', 'The selected runway provenance cannot be verified.'); }
+        if (!directions.includes(direction)) {
+          return reject('conflict', 'The selected direction does not match the runway provenance.');
+        }
+        const receipts = ledger.rows.filter(row => row[0] === registrationId);
+        if (!receipts.length) return reject('waiting-for-registration', 'Registration receipt not found.');
+        const receipt = receipts[0];
+        if (receipts.length !== 1 || receipt[1] !== '' || receipt[6] !== 'addWaterRunwayToDatabase' ||
+            typeof receipt[2] !== 'string' || !receipt[2].trim() ||
+            typeof receipt[3] !== 'string' || !/^c1:[A-Za-z0-9_-]{43}$/.test(receipt[3]) ||
+            receipt[4] !== 'tool:' + receipt[3] || !Number.isFinite(Date.parse(receipt[5]))) {
+          return reject('conflict', 'The selected runway registration receipt cannot be verified.');
+        }
+      }
+      if (registrationSupplied) {
         if (!/^[a-zA-Z0-9_-]{16,100}$/.test(registration.id || '') ||
             registration.method !== 'addWaterRunwayToDatabase' || registration.actorKey !== op.actorKey ||
             registration.flightLegId !== '' || !Array.isArray(registration.args) || registration.args.length !== 1) {
           return reject('conflict', 'Invalid registration dependency.');
         }
-        if (known.registrationOperationId && known.registrationOperationId !== registration.id) {
+        if (provenancePresent && known.registrationOperationId !== registration.id) {
           return reject('conflict', 'Registration operation does not match the selected runway.');
         }
         const receipts = ledger.rows.filter(row => row[0] === registration.id);

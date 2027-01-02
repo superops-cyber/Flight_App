@@ -304,18 +304,26 @@ Creating a second operation ID creates a separate survey: clients must retain
 and reuse the original operation until its receipt has been verified.
 
 For water runway rows created by synchronized registration, each newly created
-direction records the registration operation ID in `KNOWN_FEATURES`. Supply
-the **entire original** `addWaterRunwayToDatabase` operation as
-`args[0].registrationOperation` in the survey operation. Its committed
-receipt, account, spreadsheet, location and selected direction must match.
-The registration must complete before the survey. A missing row, operation or
-receipt returns `waiting-for-registration`; a mismatched or unverifiable
-dependency returns `conflict`. A registration made by another account cannot
-be used as a dependency for this account. Existing unmarked runway rows do
-not require a registration receipt. This provenance rule applies to newly
-created rows; historical test rows are not migrated and cannot be distinguished
-reliably by their receipt alone. Do not remove the provenance marker from
-registered rows. Ambiguous or malformed reference records require review.
+direction records the registration operation ID in `KNOWN_FEATURES`. A
+survey based on a pending local registration must include the **entire original**
+`addWaterRunwayToDatabase` operation as `args[0].registrationOperation`. Its
+committed receipt, submitting account, spreadsheet, location and selected
+direction must match. The client must retain this dependency until the
+registration is verified; supplying an invalid or mismatched operation is a
+conflict, even when a server runway already exists.
+
+An authorized pilot surveying a committed server runway need not possess the
+registering pilot's private operation. Without an explicit dependency the
+backend checks the unique canonical airport row and, when marked, its stored
+water-runway provenance, direction and unique registration receipt in the same
+spreadsheet. The receipt and runway rows were created in the same atomic batch;
+this relies on the integrity of the server spreadsheet and ledger, not on a
+client claim. The receipt fingerprint alone does not reconstruct the original
+registration payload. Missing server rows or receipts return
+`waiting-for-registration`; malformed, ambiguous or inconsistent evidence
+returns `conflict`. Existing unmarked runway rows do not require a receipt.
+Historical test rows are not migrated. Do not remove provenance markers from
+registered rows. A survey registration does not imply operational approval.
 
 The configured spreadsheet must have `DB_Airports` with ICAO, runway,
 infrastructure and `KNOWN_FEATURES` columns, a provisioned
