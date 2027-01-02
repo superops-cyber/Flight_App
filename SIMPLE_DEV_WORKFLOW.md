@@ -244,6 +244,12 @@ When no ICAO is supplied for a water runway, the existing `W-` name convention
 is also used as its internal airport lookup code. A code collision with a
 different recorded location is rejected for review. Runway designators are
 explicit; no reciprocal direction is inferred by this tool.
+The water survey's registration panel uses this same queue and stores the
+registration operation ID in its local draft. Pending, verified, and
+conflicted registrations are distinguished locally; none implies operational
+approval. Local registration and its survey draft are separate writes, so
+after a storage failure select the preserved registration again before
+continuing. Survey submission does not yet verify the registration receipt.
 
 ### Offline inclinometer and manuals
 
